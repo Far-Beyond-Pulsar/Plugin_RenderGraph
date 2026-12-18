@@ -205,12 +205,19 @@ impl RenderGraphEditor {
     /// overlays over it.
     pub(crate) fn render_center(
         &mut self,
-        _window: &mut Window,
+        window: &mut Window,
         cx: &mut Context<Self>,
     ) -> AnyElement {
         let Some(canvas) = self.active_canvas().cloned() else {
             return div().into_any_element();
         };
+        if let Some(comment) = self
+            .editing_comment
+            .and_then(|i| canvas.read(cx).graph().comments.get(i))
+        {
+            let name = format!("comments/{}", comment.id);
+            self.share.caret(&self.comment_input, &name, window, cx);
+        }
         let read_only = self.read_only.is_some();
         if canvas.read(cx).read_only() != read_only {
             canvas.update(cx, |canvas, cx| canvas.set_read_only(read_only, cx));
@@ -454,6 +461,8 @@ pub struct PropertiesPanel {
     editor: WeakEntity<RenderGraphEditor>,
     /// Text inputs by graph, node and parameter key.
     inputs: HashMap<String, Entity<InputState>>,
+    /// What each input's value was, and at which count of others' changes.
+    seen: HashMap<String, (u64, String)>,
     focus_handle: FocusHandle,
 }
 
@@ -465,7 +474,21 @@ impl PropertiesPanel {
         Self {
             editor,
             inputs: HashMap::new(),
+            seen: HashMap::new(),
             focus_handle: cx.focus_handle(),
+        }
+    }
+
+    /// Shows others' carets in `input`.
+    fn bind_caret(
+        &self,
+        input: &Entity<InputState>,
+        name: &str,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        if let Some(editor) = self.editor.upgrade() {
+            editor.update(cx, |editor, cx| editor.share.caret(input, name, window, cx));
         }
     }
 
@@ -481,14 +504,32 @@ impl PropertiesPanel {
         cx: &mut Context<Self>,
     ) -> Entity<InputState> {
         let slot = format!("{graph}\u{1f}{node}\u{1f}{key}");
+        // Another person's change shows even in the focused input, so that leaving
+        // it does not write the old text back.
+        let revision = self
+            .editor
+            .upgrade()
+            .map_or(0, |editor| editor.read(cx).peer_revision);
+        let taken = self
+            .seen
+            .insert(slot.clone(), (revision, current.to_string()))
+            .is_some_and(|(seen, value)| seen != revision && value != current);
+        let name = format!("graphs/{graph}/nodes/{node}/{key}");
         if let Some(existing) = self.inputs.get(&slot) {
             let existing = existing.clone();
             let focused = existing.read(cx).focus_handle(cx).is_focused(window);
-            if !focused && existing.read(cx).text().to_string() != current {
-                existing.update(cx, |input, cx| {
-                    input.set_value(current.to_string(), window, cx)
-                });
+            if existing.read(cx).text().to_string() != current {
+                if taken {
+                    existing.update(cx, |input, cx| {
+                        input.set_value_silent(current.to_string(), window, cx)
+                    });
+                } else if !focused {
+                    existing.update(cx, |input, cx| {
+                        input.set_value(current.to_string(), window, cx)
+                    });
+                }
             }
+            self.bind_caret(&existing, &name, window, cx);
             return existing;
         }
         let input = cx.new(|cx| {
@@ -527,6 +568,7 @@ impl PropertiesPanel {
             },
         )
         .detach();
+        self.bind_caret(&input, &name, window, cx);
         self.inputs.insert(slot, input.clone());
         input
     }

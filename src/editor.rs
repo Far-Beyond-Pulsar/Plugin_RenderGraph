@@ -30,6 +30,8 @@ use crate::model;
 use crate::preview::PipelinePreview;
 use crate::profile::{RenderProfile, SectionNames, MENU_COLLAPSE, MENU_EXPAND};
 
+mod sharing;
+
 /// Grid the canvas snaps nodes and comments to.
 pub const GRID: f64 = 10.0;
 
@@ -102,6 +104,9 @@ pub struct RenderGraphEditor {
 
     pub(crate) editing_comment: Option<usize>,
     pub(crate) comment_input: Entity<InputState>,
+    /// Counts changes taken from others, for inputs that must show them.
+    pub(crate) peer_revision: u64,
+    pub(crate) share: ui::collab::ModelShare,
     _subscriptions: Vec<Subscription>,
 }
 
@@ -152,6 +157,7 @@ impl RenderGraphEditor {
             },
         ));
         let read_only = engine_fs::virtual_fs::mount_of(&file);
+        let share = ui::collab::share_model(sharing::SHARED_FIELDS, window, cx);
         let editor = Self {
             file: file.clone(),
             status: read_only.as_ref().map(|mount| Status {
@@ -180,6 +186,8 @@ impl RenderGraphEditor {
             focus_handle: cx.focus_handle(),
             editing_comment: None,
             comment_input,
+            peer_revision: 0,
+            share,
             _subscriptions: subscriptions,
         };
         cx.spawn_in(window, async move |this, cx| {
@@ -461,7 +469,16 @@ impl RenderGraphEditor {
         let (history, canvas) = (tab.history.clone(), tab.canvas.clone());
         let undone = plugin_editor_api::undo::lock(&history)
             .undo(|command| {
-                canvas.update(cx, |canvas, cx| canvas.undo_changes(&command.changes, cx));
+                canvas.update(cx, |canvas, cx| {
+                    // In a session others edit this graph: take back only what is
+                    // still as this edit left it.
+                    if ui::collab::Shared::get(cx).is_some() {
+                        let own = command.changes.still_mine(canvas.graph());
+                        canvas.undo_changes(&own, cx)
+                    } else {
+                        canvas.undo_changes(&command.changes, cx)
+                    }
+                });
                 true
             })
             .is_some();
