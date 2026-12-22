@@ -33,6 +33,9 @@ wgpu = { workspace = true }
 parking_lot = { workspace = true }
 gpui-ce = { workspace = true }
 ui = { workspace = true }
+# The preview scene loads in an editor task.
+ui_common = { workspace = true }
+editor_task_queue = { workspace = true }
 
 # The shared graph canvas: document model, layout, drawing, input and the
 # profile API this plugin implements.
