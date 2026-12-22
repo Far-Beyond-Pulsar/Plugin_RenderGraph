@@ -18,7 +18,8 @@ use std::path::PathBuf;
 use std::sync::atomic::{AtomicU32, AtomicU64};
 use std::sync::{Arc, Mutex};
 
-use engine_backend::scene::{new_scene, RuntimeLevel};
+use editor_task_queue::{TaskDescription, TaskDuration};
+use engine_backend::scene::{new_scene, PreparedLevelFile, RuntimeLevel};
 use engine_backend::services::gpu_renderer::{GpuRenderer, GpuRendererBuilder};
 use engine_backend::services::render_runtimes::{
     self, RuntimeDescription, RuntimeHandle, UpdateMode,
@@ -28,6 +29,7 @@ use engine_backend::subsystems::render::EditorCameraState;
 use gpui::*;
 use ui::dock::{Panel, PanelEvent};
 use ui::ActiveTheme as _;
+use ui_common::in_task::InTask as _;
 
 use crate::model;
 
@@ -84,28 +86,16 @@ pub struct PipelinePreview {
     /// What the last apply did: `true` is an error.
     status: Option<(bool, String)>,
     focus_handle: FocusHandle,
+    _scene_load: Option<Task<()>>,
 }
 
 impl PipelinePreview {
     pub fn new(cx: &mut Context<Self>) -> Self {
         let scene = Arc::new(parking_lot::RwLock::new(new_scene()));
-        match write_test_scene() {
-            Ok(path) => {
-                // Never waits for the preview's assets: the renderer's frame
-                // pump binds them as they finish, and this runs on the UI thread.
-                let mut store = scene.write();
-                match RuntimeLevel::prepare_for_project(&path)
-                    .and_then(|prepared| RuntimeLevel::apply_prepared(prepared, &mut store.world))
-                {
-                    Ok(_) => {}
-                    Err(error) => tracing::warn!("Preview scene did not load: {error}"),
-                }
-                let _ = engine_fs::virtual_fs::delete_path(&path);
-            }
-            Err(error) => tracing::warn!("Preview scene could not be written: {error}"),
-        }
         let engine = Arc::new(Mutex::new(
-            GpuRendererBuilder::new(1, 1).scene_db(scene).build(),
+            GpuRendererBuilder::new(1, 1)
+                .scene_db(Arc::clone(&scene))
+                .build(),
         ));
         let runtime = render_runtimes::global().create(
             RuntimeDescription {
@@ -117,7 +107,7 @@ impl PipelinePreview {
             },
             Arc::clone(&engine),
         );
-        let preview = Self {
+        let mut preview = Self {
             engine,
             runtime,
             window_presence: None,
@@ -130,9 +120,39 @@ impl PipelinePreview {
             distance: 6.0,
             drag_from: None,
             pipeline_id: None,
-            status: None,
+            status: Some((false, LOADING_SCENE.to_string())),
             focus_handle: cx.focus_handle(),
+            _scene_load: None,
         };
+        // Writing, reading and migrating the level (and scanning the project's
+        // classes) run in a task; only applying it happens here. The renderer
+        // draws an empty scene until then.
+        preview._scene_load = Some(cx.in_task(
+            TaskDescription::new("Load render preview scene", "render", TaskDuration::Short),
+            |ctx| {
+                ctx.set_phase("Preparing the preview level");
+                prepare_test_scene()
+            },
+            move |preview, prepared, cx| {
+                let applied = prepared.and_then(|prepared| {
+                    RuntimeLevel::apply_prepared(prepared, &mut scene.write().world)
+                        .map(|_| ())
+                        .map_err(|error| error.to_string())
+                });
+                if preview
+                    .status
+                    .as_ref()
+                    .is_some_and(|(_, s)| s == LOADING_SCENE)
+                {
+                    preview.status = None;
+                }
+                if let Err(error) = applied {
+                    tracing::warn!("Preview scene did not load: {error}");
+                    preview.status = Some((true, format!("Preview scene did not load: {error}")));
+                }
+                cx.notify();
+            },
+        ));
         preview.apply_camera();
         preview
     }
@@ -217,6 +237,18 @@ pub(crate) fn blocked(
 ) -> Option<String> {
     let problems = model::problems(asset, registry);
     (!problems.is_empty()).then(|| problems.join("; "))
+}
+
+/// Status shown while the test scene is being prepared.
+const LOADING_SCENE: &str = "Loading preview scene…";
+
+/// Write the built-in level, read it as a project level and remove it.
+/// Reads and writes files: call it from a task.
+fn prepare_test_scene() -> Result<PreparedLevelFile, String> {
+    let path = write_test_scene().map_err(|error| error.to_string())?;
+    let prepared = RuntimeLevel::prepare_for_project(&path).map_err(|error| error.to_string());
+    let _ = engine_fs::virtual_fs::delete_path(&path);
+    prepared
 }
 
 fn write_test_scene() -> std::io::Result<PathBuf> {
