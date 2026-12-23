@@ -50,8 +50,14 @@ pub struct Command {
 }
 
 impl UndoEntry for Command {
+    /// `label` is a key of this plugin's locale file for its own edits, else
+    /// the canvas's fixed English name; either is translated when shown.
     fn label(&self) -> String {
-        self.label.clone()
+        if self.label.starts_with("RenderGraph.") {
+            rust_i18n::t!(self.label.as_str()).into_owned()
+        } else {
+            ui_common::canvas_edits::canvas_edit_label(&self.label)
+        }
     }
 }
 
@@ -639,7 +645,7 @@ impl RenderGraphEditor {
             cx,
         );
         let _ = canvas.update(cx, |canvas, cx| {
-            canvas.apply("Collapse to section", &commands, cx)
+            canvas.apply("RenderGraph.Undo.CollapseToSection", &commands, cx)
         });
         canvas.update(cx, |canvas, cx| canvas.select_nodes([placed], cx));
         cx.notify();
@@ -665,7 +671,7 @@ impl RenderGraphEditor {
         match crate::collapse::expand(canvas.read(cx).graph(), node, &section) {
             Ok(commands) => {
                 let _ = canvas.update(cx, |canvas, cx| {
-                    canvas.apply("Expand section", &commands, cx)
+                    canvas.apply("RenderGraph.Undo.ExpandSection", &commands, cx)
                 });
             }
             Err(error) => {
