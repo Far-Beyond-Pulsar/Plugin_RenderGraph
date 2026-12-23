@@ -6,6 +6,7 @@
 //! stop a graph from building. The document itself, and how it becomes a
 //! `.rendergraph` asset, is [`crate::document`].
 
+use rust_i18n::t;
 use std::collections::{BTreeMap, HashMap};
 use std::sync::{Arc, OnceLock};
 
@@ -133,10 +134,9 @@ pub fn pin_is_quiet(type_name: &str, label: &str) -> bool {
         PinKind::Scene => true,
         PinKind::Flow | PinKind::Frame => false,
         _ => {
-            type_name
-                .split_once(':')
-                .is_some_and(|(_, resource)| resource.starts_with(helio_graph_asset::SCENEDB_PREFIX))
-                || label.ends_with(PREV_FRAME)
+            type_name.split_once(':').is_some_and(|(_, resource)| {
+                resource.starts_with(helio_graph_asset::SCENEDB_PREFIX)
+            }) || label.ends_with(PREV_FRAME)
         }
     }
 }
@@ -149,45 +149,40 @@ const PREV_FRAME: &str = " (prev frame)";
 /// what flows the other way. Pure, so it is tested without a canvas.
 pub fn pin_tooltip(type_name: &str, label: &str, input: bool) -> String {
     let (what, persistent) = match pin_type_of(type_name).kind {
-        PinKind::Flow => ("Execution: runs after the pass before it", false),
-        PinKind::Texture => ("Texture", false),
-        PinKind::Depth => ("Depth target", false),
-        PinKind::Buffer => ("Buffer", false),
-        PinKind::Scene => ("Scene input: supplied by the host", false),
-        PinKind::Frame => ("Frame buffer: the image that is presented", false),
+        PinKind::Flow => ("RenderGraph.Pin.Execution", false),
+        PinKind::Texture => ("RenderGraph.Pin.Texture", false),
+        PinKind::Depth => ("RenderGraph.Pin.Depth", false),
+        PinKind::Buffer => ("RenderGraph.Pin.Buffer", false),
+        PinKind::Scene => ("RenderGraph.Pin.Scene", false),
+        PinKind::Frame => ("RenderGraph.Pin.Frame", false),
     };
     let persistent = persistent || type_name.starts_with("ptex:") || type_name.starts_with("pbuf:");
+    let what = t!(what).to_string();
     let mut lines = vec![if label.is_empty() {
-        what.to_string()
+        what.clone()
     } else {
         label.to_string()
     }];
     if !label.is_empty() {
         lines.push(if persistent {
-            format!("{what}, persistent across frames")
+            t!("RenderGraph.Pin.Persistent", what = what).to_string()
         } else {
-            what.to_string()
+            what.clone()
         });
     }
     if pin_type_of(type_name).kind == PinKind::Frame {
-        lines.push(
-            if input {
-                "Takes the frame from the pass wired here"
-            } else {
-                "Draws the final image: wire it to the Output"
-            }
-            .to_string(),
-        );
+        lines.push(if input {
+            t!("RenderGraph.Pin.TakesFrame").to_string()
+        } else {
+            t!("RenderGraph.Pin.DrawsFinal").to_string()
+        });
     } else if let Some((_, resource)) = type_name.split_once(':') {
-        lines.push(format!("Resource: {resource}"));
-        lines.push(
-            if input {
-                "Bound by name to the latest earlier writer"
-            } else {
-                "Read by name by later passes"
-            }
-            .to_string(),
-        );
+        lines.push(t!("RenderGraph.Pin.Resource", resource = resource).to_string());
+        lines.push(if input {
+            t!("RenderGraph.Pin.BoundByName").to_string()
+        } else {
+            t!("RenderGraph.Pin.ReadByName").to_string()
+        });
     }
     lines.join("\n")
 }

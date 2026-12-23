@@ -6,6 +6,7 @@
 //! the reverse. Both are pure operations on Graphy documents that return edit
 //! commands for the graph they act on.
 
+use rust_i18n::t;
 use std::collections::{BTreeMap, BTreeSet, HashSet};
 
 use graphy::{
@@ -86,7 +87,7 @@ pub fn collapse(
         })
         .collect();
     if inside.is_empty() {
-        return Err("Select the nodes to collapse into a section".to_string());
+        return Err(t!("RenderGraph.Error.SelectToCollapse").to_string());
     }
 
     let number = (1..)
@@ -302,7 +303,7 @@ pub fn expand(
         .get(node_id)
         .is_some_and(|n| sections::section_id(&n.node_type).is_some())
     {
-        return Err("Select a section to expand".to_string());
+        return Err(t!("RenderGraph.Error.SelectToExpand").to_string());
     }
     let is_type = |id: &str, ty: &str| section.nodes.get(id).is_some_and(|n| n.node_type == ty);
     let inner: Vec<&NodeInstance> = {
@@ -315,10 +316,7 @@ pub fn expand(
         nodes
     };
     if let Some(clash) = inner.iter().find(|n| graph.nodes.contains_key(&n.id)) {
-        return Err(format!(
-            "Node `{}` of the section is already in this graph",
-            clash.id
-        ));
+        return Err(t!("RenderGraph.Error.NodeClash", node = clash.id).to_string());
     }
 
     let incoming: Vec<&Connection> = graph

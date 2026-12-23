@@ -2,6 +2,8 @@
 //! buffer is only a name for visual cleanliness; each row adds a Get or Set node
 //! for it, as many as the author wants, so a wire never has to cross the graph.
 
+use rust_i18n::t;
+
 use crate::editor::RenderGraphEditor;
 use gpui::*;
 use helio_graph_asset::{buffers, core_nodes, PinType};
@@ -24,7 +26,9 @@ impl BuffersPanel {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) -> Self {
-        let search = cx.new(|cx| InputState::new(window, cx).placeholder("Search buffers…"));
+        let search = cx.new(|cx| {
+            InputState::new(window, cx).placeholder(t!("RenderGraph.Buffers.Search").to_string())
+        });
         cx.subscribe_in(
             &search,
             window,
@@ -61,15 +65,15 @@ impl BuffersPanel {
         });
     }
 
-    /// The heading a kind of buffer is listed under.
+    /// The translation key of the heading a kind of buffer is listed under.
     fn heading(ty: PinType) -> &'static str {
         match ty.prefix() {
-            Some("tex") => "Textures",
-            Some("ptex") => "Persistent textures",
-            Some("depth") => "Depth",
-            Some("buf") => "Buffers",
-            Some("pbuf") => "Persistent buffers",
-            _ => "Other",
+            Some("tex") => "RenderGraph.Buffers.Textures",
+            Some("ptex") => "RenderGraph.Buffers.PersistentTextures",
+            Some("depth") => "RenderGraph.Buffers.Depth",
+            Some("buf") => "RenderGraph.Buffers.Title",
+            Some("pbuf") => "RenderGraph.Buffers.PersistentBuffers",
+            _ => "RenderGraph.Buffers.Other",
         }
     }
 }
@@ -88,7 +92,9 @@ impl Panel for BuffersPanel {
     }
 
     fn title(&self, _window: &Window, _cx: &App) -> AnyElement {
-        "Buffers".into_any_element()
+        t!("RenderGraph.Buffers.Title")
+            .to_string()
+            .into_any_element()
     }
 }
 
@@ -124,7 +130,7 @@ impl Render for BuffersPanel {
                         .text_xs()
                         .font_semibold()
                         .text_color(muted)
-                        .child(group),
+                        .child(t!(group).to_string()),
                 );
             }
             let get_entry = entry.clone();
@@ -139,16 +145,30 @@ impl Render for BuffersPanel {
                     .rounded_sm()
                     .hover(|style| style.bg(hover))
                     .child(div().flex_1().text_sm().truncate().child(name.clone()))
-                    .child(pill(("get", index), "Get", accent).on_click(cx.listener(
-                        move |this, _, window, cx| {
-                            this.add(core_nodes::BUFFER_GET, get_entry.clone(), window, cx);
-                        },
-                    )))
-                    .child(pill(("set", index), "Set", accent).on_click(cx.listener(
-                        move |this, _, window, cx| {
-                            this.add(core_nodes::BUFFER_SET, set_entry.clone(), window, cx);
-                        },
-                    ))),
+                    .child(
+                        pill(
+                            ("get", index),
+                            t!("RenderGraph.Buffers.Get").to_string(),
+                            accent,
+                        )
+                        .on_click(cx.listener(
+                            move |this, _, window, cx| {
+                                this.add(core_nodes::BUFFER_GET, get_entry.clone(), window, cx);
+                            },
+                        )),
+                    )
+                    .child(
+                        pill(
+                            ("set", index),
+                            t!("RenderGraph.Buffers.Set").to_string(),
+                            accent,
+                        )
+                        .on_click(cx.listener(
+                            move |this, _, window, cx| {
+                                this.add(core_nodes::BUFFER_SET, set_entry.clone(), window, cx);
+                            },
+                        )),
+                    ),
             );
         }
         if known.is_empty() {
@@ -157,7 +177,7 @@ impl Render for BuffersPanel {
                     .p_2()
                     .text_xs()
                     .text_color(muted)
-                    .child("Buffers appear once the pass pins are known."),
+                    .child(t!("RenderGraph.Buffers.Empty").to_string()),
             );
         }
 
@@ -168,15 +188,19 @@ impl Render for BuffersPanel {
             .gap_1()
             .p_1()
             .child(TextInput::new(&self.search).text_sm())
-            .child(div().px_2().text_xs().text_color(muted).child(
-                "Buffers are variables. Add as many Get and Set nodes as keep the graph tidy.",
-            ))
+            .child(
+                div()
+                    .px_2()
+                    .text_xs()
+                    .text_color(muted)
+                    .child(t!("RenderGraph.Buffers.Hint").to_string()),
+            )
             .child(list)
     }
 }
 
 /// A small button that adds a node.
-fn pill(id: (&'static str, usize), label: &'static str, accent: Hsla) -> Stateful<Div> {
+fn pill(id: (&'static str, usize), label: String, accent: Hsla) -> Stateful<Div> {
     div()
         .id(ElementId::from(id))
         .px_2()

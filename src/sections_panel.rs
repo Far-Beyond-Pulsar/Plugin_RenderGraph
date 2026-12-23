@@ -3,6 +3,7 @@
 
 use crate::editor::RenderGraphEditor;
 use gpui::*;
+use rust_i18n::t;
 use ui::dock::{Panel, PanelEvent};
 use ui::{ActiveTheme as _, StyledExt as _};
 
@@ -46,7 +47,9 @@ impl Panel for SectionsPanel {
     }
 
     fn title(&self, _window: &Window, _cx: &App) -> AnyElement {
-        "Sections".into_any_element()
+        t!("RenderGraph.Sections.Title")
+            .to_string()
+            .into_any_element()
     }
 }
 
@@ -94,7 +97,7 @@ impl Render for SectionsPanel {
                         div()
                             .text_xs()
                             .text_color(muted)
-                            .child(format!("{nodes} nodes")),
+                            .child(t!("RenderGraph.Sections.Nodes", count = nodes).to_string()),
                     ),
             );
         }
@@ -104,7 +107,7 @@ impl Render for SectionsPanel {
                     .p_2()
                     .text_xs()
                     .text_color(muted)
-                    .child("No sections. Select nodes and collapse them to make one."),
+                    .child(t!("RenderGraph.Sections.Empty").to_string()),
             );
         }
 
@@ -120,7 +123,7 @@ impl Render for SectionsPanel {
                     .text_xs()
                     .font_semibold()
                     .text_color(muted)
-                    .child("Click a section to open it."),
+                    .child(t!("RenderGraph.Sections.Hint").to_string()),
             )
             .child(list)
     }
