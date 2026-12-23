@@ -22,12 +22,14 @@ use gpui::*;
 use plugin_editor_api::*;
 use ui::dock::PanelView;
 
+rust_i18n::i18n!("locales", fallback = "en");
+
 mod buffers_panel;
-/// The plugin's example graphs, served as `examples/` in its folder.
-mod examples;
 mod collapse;
 pub mod document;
 pub mod editor;
+/// The plugin's example graphs, served as `examples/` in its folder.
+mod examples;
 pub mod model;
 mod preview;
 pub mod profile;

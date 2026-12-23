@@ -10,6 +10,7 @@
 //! `GraphAsset` is produced from it because that is what Helio's `validate` and
 //! compiler take. It is a projection that is never edited.
 
+use rust_i18n::t;
 use std::collections::{HashMap, HashSet};
 
 use graphy::core::GraphComment;
@@ -694,7 +695,7 @@ pub fn save_copy_to_project(
     mut asset: GraphAsset,
 ) -> Result<std::path::PathBuf, String> {
     let project = engine_state::get_project_path()
-        .ok_or_else(|| "No project is open to save a copy into".to_string())?;
+        .ok_or_else(|| t!("RenderGraph.Error.NoProject").to_string())?;
     let folder = std::path::Path::new(&project).join(COPIES_FOLDER);
     let stem = source.file_stem().map_or_else(
         || "RenderGraph".to_string(),

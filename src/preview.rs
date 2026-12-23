@@ -14,6 +14,7 @@
 //! output and frame pump are shared with the level editor through
 //! `ui_helio_viewport`.
 
+use rust_i18n::t;
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicU32, AtomicU64};
 use std::sync::{Arc, Mutex};
@@ -99,9 +100,9 @@ impl PipelinePreview {
         ));
         let runtime = render_runtimes::global().create(
             RuntimeDescription {
-                label: "Render graph preview".into(),
+                label: t!("RenderGraph.Preview.Label").to_string(),
                 origin: pulsar_plugins::origin!(),
-                scene_label: "preview test scene".into(),
+                scene_label: t!("RenderGraph.Preview.SceneLabel").to_string(),
                 priority: 0,
                 mode: UpdateMode::WhenVisible,
             },
@@ -120,7 +121,7 @@ impl PipelinePreview {
             distance: 6.0,
             drag_from: None,
             pipeline_id: None,
-            status: Some((false, LOADING_SCENE.to_string())),
+            status: Some((false, loading_scene())),
             focus_handle: cx.focus_handle(),
             _scene_load: None,
         };
@@ -142,13 +143,16 @@ impl PipelinePreview {
                 if preview
                     .status
                     .as_ref()
-                    .is_some_and(|(_, s)| s == LOADING_SCENE)
+                    .is_some_and(|(_, s)| *s == loading_scene())
                 {
                     preview.status = None;
                 }
                 if let Err(error) = applied {
                     tracing::warn!("Preview scene did not load: {error}");
-                    preview.status = Some((true, format!("Preview scene did not load: {error}")));
+                    preview.status = Some((
+                        true,
+                        t!("RenderGraph.Error.PreviewScene", error = error).to_string(),
+                    ));
                 }
                 cx.notify();
             },
@@ -172,7 +176,7 @@ impl PipelinePreview {
             }
         }
         self.pipeline_id = Some(id);
-        self.status = Some((false, "Preview updated".to_string()));
+        self.status = Some((false, t!("RenderGraph.Preview.Updated").to_string()));
         cx.notify();
     }
 
@@ -240,7 +244,9 @@ pub(crate) fn blocked(
 }
 
 /// Status shown while the test scene is being prepared.
-const LOADING_SCENE: &str = "Loading preview scene…";
+fn loading_scene() -> String {
+    t!("RenderGraph.Preview.Loading").to_string()
+}
 
 /// Write the built-in level, read it as a project level and remove it.
 /// Reads and writes files: call it from a task.
@@ -275,7 +281,9 @@ impl Panel for PipelinePreview {
     }
 
     fn title(&self, _window: &Window, _cx: &App) -> AnyElement {
-        "Preview".into_any_element()
+        t!("RenderGraph.Preview.Title")
+            .to_string()
+            .into_any_element()
     }
 
     fn set_active(&mut self, active: bool, _window: &mut Window, _cx: &mut App) {

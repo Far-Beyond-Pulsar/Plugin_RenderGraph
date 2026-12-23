@@ -3,6 +3,7 @@
 //! pins, and which nodes open another graph. Pure Rust (no GPUI); the canvas
 //! owns the document, layout, drawing and input.
 
+use rust_i18n::t;
 use std::collections::HashMap;
 use std::sync::{Arc, RwLock};
 
@@ -37,11 +38,14 @@ pub struct RenderResolver;
 impl TypeResolver for RenderResolver {
     fn compatibility(&self, from: &DataType, to: &DataType) -> Compatibility {
         match StructuralResolver.compatibility(from, to) {
-            Compatibility::Unknown => Compatibility::Incompatible(format!(
-                "{} cannot connect to {}",
-                model::type_name(from),
-                model::type_name(to)
-            )),
+            Compatibility::Unknown => Compatibility::Incompatible(
+                t!(
+                    "RenderGraph.Error.CannotConnect",
+                    from = model::type_name(from),
+                    to = model::type_name(to)
+                )
+                .to_string(),
+            ),
             other => other,
         }
     }
@@ -63,9 +67,9 @@ impl Presenter for RenderPresenter {
         }
         if matches!(ty, ENTRY_TYPE | EXIT_TYPE) {
             let (title, icon) = if ty == ENTRY_TYPE {
-                ("Section Entry", '▶')
+                (t!("RenderGraph.Sections.Entry").to_string(), '▶')
             } else {
-                ("Section Exit", '◀')
+                (t!("RenderGraph.Sections.Exit").to_string(), '◀')
             };
             let mut p = NodePresentation::card(title, rgba(0x7c, 0x3a, 0xed, 1.0));
             p.icon = Some(icon);
@@ -108,7 +112,12 @@ impl Presenter for RenderPresenter {
         model::pin_is_quiet(&model::type_name(pin.data_type()), &pin.pin.name)
     }
 
-    fn pin_tooltip(&self, _node: &NodeInstance, pin: &PinInstance, side: PinSide) -> Option<String> {
+    fn pin_tooltip(
+        &self,
+        _node: &NodeInstance,
+        pin: &PinInstance,
+        side: PinSide,
+    ) -> Option<String> {
         Some(model::pin_tooltip(
             &model::type_name(pin.data_type()),
             &pin.pin.name,
@@ -175,7 +184,10 @@ impl GraphProfile for RenderProfile {
     fn menu_items(&self, graph: &GraphDescription, target: &MenuTarget) -> Vec<MenuItem> {
         let mut items = Vec::new();
         if matches!(target, MenuTarget::Node(_) | MenuTarget::Selection) {
-            items.push(MenuItem::new(MENU_COLLAPSE, "Collapse to Section").separated());
+            items.push(
+                MenuItem::new(MENU_COLLAPSE, t!("RenderGraph.Menu.Collapse").to_string())
+                    .separated(),
+            );
         }
         if let MenuTarget::Node(id) = target {
             let section = graph
@@ -183,7 +195,10 @@ impl GraphProfile for RenderProfile {
                 .get(id)
                 .is_some_and(|node| sections::section_id(&node.node_type).is_some());
             if section {
-                items.push(MenuItem::new(MENU_EXPAND, "Expand Section"));
+                items.push(MenuItem::new(
+                    MENU_EXPAND,
+                    t!("RenderGraph.Menu.Expand").to_string(),
+                ));
             }
         }
         items

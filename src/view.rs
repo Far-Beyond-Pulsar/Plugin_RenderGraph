@@ -2,6 +2,7 @@
 //! the dock layout, and the Properties panel. The context menu and node picker are
 //! the canvas's own.
 
+use rust_i18n::t;
 use std::collections::HashMap;
 use std::sync::Arc;
 
@@ -89,9 +90,9 @@ impl RenderGraphEditor {
         let status = self.status.clone();
         let active = self.active_tab();
         let mut menus = plugin_editor_api::EditorMenuStrip::new("render-graph-editor-menus").menu(
-            plugin_editor_api::EditorMenu::new("Edit").undo_redo(
-                "Undo",
-                "Redo",
+            plugin_editor_api::EditorMenu::new(t!("RenderGraph.Menu.Edit").to_string()).undo_redo(
+                t!("RenderGraph.Menu.Undo").to_string(),
+                t!("RenderGraph.Menu.Redo").to_string(),
                 active.map(|tab| tab.history.clone() as _),
             ),
         );
@@ -122,8 +123,8 @@ impl RenderGraphEditor {
                 Button::new("toolbar-save")
                     .small()
                     .icon(IconName::Copy)
-                    .label("Save a copy to the project")
-                    .tooltip("This graph is read-only (a plugin serves it): save it into the project as a graph of your own")
+                    .label(t!("RenderGraph.Toolbar.SaveCopy").to_string())
+                    .tooltip(t!("RenderGraph.Toolbar.SaveCopyTooltip").to_string())
                     .on_click(cx.listener(|editor, _, _window, cx| editor.save_copy(cx)))
             } else {
                 Button::new("toolbar-save")
@@ -131,9 +132,9 @@ impl RenderGraphEditor {
                     .small()
                     .icon(IconName::FloppyDisk)
                     .tooltip(if dirty {
-                        "Save Render Graph · Unsaved changes"
+                        t!("RenderGraph.Toolbar.SaveUnsaved").to_string()
                     } else {
-                        "Save Render Graph"
+                        t!("RenderGraph.Toolbar.Save").to_string()
                     })
                     .on_click(cx.listener(|editor, _, _window, cx| editor.save(cx)))
             })
@@ -141,8 +142,8 @@ impl RenderGraphEditor {
                 Button::new("toolbar-compile")
                     .small()
                     .icon(IconName::Flash)
-                    .label("Compile")
-                    .tooltip("Check the graph and run it in the preview")
+                    .label(t!("RenderGraph.Toolbar.Compile").to_string())
+                    .tooltip(t!("RenderGraph.Toolbar.CompileTooltip").to_string())
                     .on_click(cx.listener(|editor, _, _window, cx| editor.validate(cx))),
             )
             .child(separator(cx))
@@ -151,7 +152,7 @@ impl RenderGraphEditor {
                     .ghost()
                     .small()
                     .icon(IconName::Message)
-                    .tooltip("Add Comment to Graph")
+                    .tooltip(t!("RenderGraph.Toolbar.AddComment").to_string())
                     .on_click(cx.listener(|editor, _, _window, cx| editor.add_comment(cx))),
             )
             .child(
@@ -159,18 +160,16 @@ impl RenderGraphEditor {
                     .ghost()
                     .small()
                     .icon(IconName::GitBranch)
-                    .tooltip("Auto-layout the graph")
+                    .tooltip(t!("RenderGraph.Toolbar.AutoLayout").to_string())
                     .on_click(cx.listener(|editor, _, _window, cx| editor.auto_layout(cx))),
             )
             .child(
                 Button::new("toolbar-space-pins")
                     .ghost()
                     .small()
-                    .label("Space Pins")
+                    .label(t!("RenderGraph.Toolbar.SpacePins").to_string())
                     .selected(self.space_pins())
-                    .tooltip(
-                        "Space the pins of every node by the height of the smallest node, so small nodes stack at their pins with straight wires (saved with the graph)",
-                    )
+                    .tooltip(t!("RenderGraph.Toolbar.SpacePinsTooltip").to_string())
                     .on_click(cx.listener(|editor, _, _window, cx| {
                         let on = !editor.space_pins();
                         editor.set_space_pins(on, cx)
@@ -180,11 +179,9 @@ impl RenderGraphEditor {
                 Button::new("toolbar-wired-pins")
                     .ghost()
                     .small()
-                    .label("Wired Pins")
+                    .label(t!("RenderGraph.Toolbar.WiredPins").to_string())
                     .selected(self.hide_quiet_pins())
-                    .tooltip(
-                        "Hide host inputs, SceneDB buffers and previous-frame reads while nothing is wired to them; a node says how many it hides",
-                    )
+                    .tooltip(t!("RenderGraph.Toolbar.WiredPinsTooltip").to_string())
                     .on_click(cx.listener(|editor, _, _window, cx| {
                         let on = !editor.hide_quiet_pins();
                         editor.set_hide_quiet_pins(on, cx)
@@ -351,7 +348,7 @@ impl Render for RenderGraphEditor {
                             div()
                                 .text_lg()
                                 .text_color(cx.theme().danger)
-                                .child("Render graph could not be opened"),
+                                .child(t!("RenderGraph.OpenFailed").to_string()),
                         )
                         .child(
                             div()
@@ -371,7 +368,7 @@ impl Render for RenderGraphEditor {
                 .justify_center()
                 .text_sm()
                 .text_color(cx.theme().muted_foreground)
-                .child("Loading render graph…"),
+                .child(t!("RenderGraph.Loading").to_string()),
         };
         v_flex()
             .size_full()
@@ -442,7 +439,7 @@ impl Panel for CanvasPanel {
                     .file_stem()
                     .map(|s| s.to_string_lossy().into_owned())
             })
-            .unwrap_or_else(|| "Render Graph".to_string());
+            .unwrap_or_else(|| t!("RenderGraph.Title").to_string());
         title.into_any_element()
     }
 }
@@ -588,14 +585,16 @@ impl Panel for PropertiesPanel {
     }
 
     fn title(&self, _window: &Window, _cx: &App) -> AnyElement {
-        "Properties".into_any_element()
+        t!("RenderGraph.Properties.Title")
+            .to_string()
+            .into_any_element()
     }
 }
 
 impl Render for PropertiesPanel {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         let muted = cx.theme().muted_foreground;
-        let empty = |text: &'static str| {
+        let empty = |text: String| {
             div()
                 .size_full()
                 .p_3()
@@ -605,12 +604,12 @@ impl Render for PropertiesPanel {
                 .into_any_element()
         };
         let Some(editor) = self.editor.upgrade() else {
-            return empty("No editor");
+            return empty(t!("RenderGraph.Properties.NoEditor").to_string());
         };
         let selected_tie = {
             let editor_ref = editor.read(cx);
             let Some(tab) = editor_ref.active_tab() else {
-                return empty("No graph");
+                return empty(t!("RenderGraph.Properties.NoGraph").to_string());
             };
             let canvas = tab.canvas.read(cx);
             if canvas.controller().selection.nodes.is_empty()
@@ -658,12 +657,19 @@ impl Render for PropertiesPanel {
                                 .text_lg()
                                 .font_bold()
                                 .text_color(cx.theme().foreground)
-                                .child("Zip Tie"),
+                                .child(t!("RenderGraph.Properties.ZipTie").to_string()),
                         )
-                        .child(div().text_xs().text_color(muted).child(format!(
-                            "{wire_count} wires · ({:.1}, {:.1})",
-                            position.x, position.y
-                        ))),
+                        .child(
+                            div().text_xs().text_color(muted).child(
+                                t!(
+                                    "RenderGraph.Properties.Wires",
+                                    count = wire_count,
+                                    x = format!("{:.1}", position.x),
+                                    y = format!("{:.1}", position.y)
+                                )
+                                .to_string(),
+                            ),
+                        ),
                 )
                 .child(
                     h_flex()
@@ -675,7 +681,7 @@ impl Render for PropertiesPanel {
                                 .flex_1()
                                 .text_xs()
                                 .text_color(muted)
-                                .child("Straight-through length (graph units)"),
+                                .child(t!("RenderGraph.Properties.StraightLength").to_string()),
                         )
                         .child(div().w(px(88.0)).child(TextInput::new(&input).xsmall())),
                 )
@@ -685,7 +691,7 @@ impl Render for PropertiesPanel {
         let selected = {
             let editor = editor.read(cx);
             let Some(tab) = editor.active_tab() else {
-                return empty("No graph");
+                return empty(t!("RenderGraph.Properties.NoGraph").to_string());
             };
             let canvas = tab.canvas.read(cx);
             canvas
@@ -704,7 +710,7 @@ impl Render for PropertiesPanel {
                 })
         };
         let Some((graph_id, node, title, profile)) = selected else {
-            return empty("Select a node to edit its parameters.");
+            return empty(t!("RenderGraph.Properties.SelectNode").to_string());
         };
 
         let registry = profile.registry().clone();
@@ -726,7 +732,11 @@ impl Render for PropertiesPanel {
                         "param-{}-{}",
                         node.id, field.key
                     )))
-                    .label(if on { "On" } else { "Off" })
+                    .label(if on {
+                        t!("RenderGraph.Properties.On").to_string()
+                    } else {
+                        t!("RenderGraph.Properties.Off").to_string()
+                    })
                     .xsmall()
                     .when(on, |button| button.primary())
                     .on_click(move |_, _, cx| {
@@ -807,7 +817,7 @@ impl Render for PropertiesPanel {
                     div()
                         .text_sm()
                         .text_color(muted)
-                        .child("This node has no parameters."),
+                        .child(t!("RenderGraph.Properties.NoParameters").to_string()),
                 )
             })
             .child(v_flex().gap_3().children(rows))

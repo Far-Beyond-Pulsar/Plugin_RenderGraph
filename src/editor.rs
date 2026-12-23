@@ -8,6 +8,7 @@
 //! and written from the document at save ([`crate::document::encode`]); validation
 //! and the preview read the same graphs through a [`DocRef`].
 
+use rust_i18n::t;
 use std::collections::HashMap;
 use std::path::PathBuf;
 use std::sync::{Arc, RwLock};
@@ -133,7 +134,7 @@ impl Panel for RenderGraphEditor {
 
     fn title(&self, _window: &Window, _cx: &App) -> AnyElement {
         let title = self.file.file_stem().map_or_else(
-            || "Render Graph".to_string(),
+            || t!("RenderGraph.Title").to_string(),
             |s| s.to_string_lossy().into_owned(),
         );
         div().text_sm().child(title).into_any_element()
@@ -145,7 +146,10 @@ impl RenderGraphEditor {
     /// registry waits for the pin probe), so the editor first shows that it is
     /// loading.
     pub fn open(file: PathBuf, window: &mut Window, cx: &mut Context<Self>) -> Self {
-        let comment_input = cx.new(|cx| InputState::new(window, cx).placeholder("Comment text..."));
+        let comment_input = cx.new(|cx| {
+            InputState::new(window, cx)
+                .placeholder(t!("RenderGraph.CommentPlaceholder").to_string())
+        });
         let mut subscriptions = Vec::new();
         subscriptions.push(cx.subscribe_in(
             &comment_input,
@@ -162,9 +166,7 @@ impl RenderGraphEditor {
             file: file.clone(),
             status: read_only.as_ref().map(|mount| Status {
                 is_error: false,
-                text: format!(
-                    "Read-only: served by '{mount}'. Save a copy to the project to make your own pipeline."
-                ),
+                text: t!("RenderGraph.Status.ReadOnly", mount = mount).to_string(),
             }),
             read_only,
             load_error: None,
@@ -330,7 +332,7 @@ impl RenderGraphEditor {
 
     fn display_name(&self) -> String {
         if self.name.is_empty() {
-            "Main".to_string()
+            t!("RenderGraph.Main").to_string()
         } else {
             self.name.clone()
         }
@@ -991,7 +993,7 @@ impl RenderGraphEditor {
             if let Some(reason) =
                 engine_backend::subsystems::render::helio_renderer::pipelines::graph_pin_probe_error()
             {
-                problems.insert(0, format!("node pins unavailable: {reason}"));
+                problems.insert(0, t!("RenderGraph.Error.NoPins", reason = reason).to_string());
             }
             (problems, asset)
         })
@@ -1005,13 +1007,14 @@ impl RenderGraphEditor {
             Status {
                 is_error: false,
                 text: if warnings.is_empty() {
-                    "✓ Graph is valid".to_string()
+                    t!("RenderGraph.Status.Valid").to_string()
                 } else {
-                    format!(
-                        "✓ Graph is valid, {} warning(s): {}",
-                        warnings.len(),
-                        warnings.join("; ")
+                    t!(
+                        "RenderGraph.Status.ValidWithWarnings",
+                        count = warnings.len(),
+                        warnings = warnings.join("; ")
                     )
+                    .to_string()
                 },
             }
         } else {
@@ -1043,7 +1046,7 @@ impl RenderGraphEditor {
         if let Some(error) = &self.load_error {
             self.status = Some(Status {
                 is_error: true,
-                text: format!("Save blocked because the file failed to load: {error}"),
+                text: t!("RenderGraph.Error.SaveBlocked", error = error).to_string(),
             });
             cx.notify();
             return;
@@ -1060,11 +1063,24 @@ impl RenderGraphEditor {
         });
         let written = (|| {
             if let Some(parent) = self.file.parent() {
-                engine_fs::virtual_fs::create_dir_all(parent)
-                    .map_err(|error| format!("Failed to create directory: {error}"))?;
+                engine_fs::virtual_fs::create_dir_all(parent).map_err(|error| {
+                    t!(
+                        "RenderGraph.Error.CreateDirectory",
+                        error = error.to_string()
+                    )
+                    .to_string()
+                })?;
             }
-            engine_fs::virtual_fs::write_file_atomically(&self.file, text.as_bytes())
-                .map_err(|error| format!("Failed to write {}: {error}", self.file.display()))
+            engine_fs::virtual_fs::write_file_atomically(&self.file, text.as_bytes()).map_err(
+                |error| {
+                    t!(
+                        "RenderGraph.Error.Write",
+                        path = self.file.display().to_string(),
+                        error = error.to_string()
+                    )
+                    .to_string()
+                },
+            )
         })();
         match written {
             Ok(()) => {
@@ -1074,7 +1090,7 @@ impl RenderGraphEditor {
                 }
                 self.status = Some(Status {
                     is_error: false,
-                    text: "Saved".to_string(),
+                    text: t!("RenderGraph.Status.Saved").to_string(),
                 });
                 self.apply_to_preview(asset, cx);
             }
@@ -1118,7 +1134,7 @@ impl RenderGraphEditor {
                 self.read_only = None;
                 self.status = Some(Status {
                     is_error: false,
-                    text: format!("Saved a copy: {shown}. Pick it in World Settings to run it."),
+                    text: t!("RenderGraph.Status.SavedCopy", path = shown).to_string(),
                 });
             }
             Err(error) => {
@@ -1136,9 +1152,9 @@ impl RenderGraphEditor {
 /// Reads and decodes the file at `file`.
 fn load(file: &std::path::Path) -> Result<RenderDocument, String> {
     let bytes = engine_fs::virtual_fs::read_file(file)
-        .map_err(|error| format!("Failed to read file: {error}"))?;
+        .map_err(|error| t!("RenderGraph.Error.Read", error = error.to_string()).to_string())?;
     let text = String::from_utf8(bytes)
-        .map_err(|error| format!("Render graph is not valid UTF-8: {error}"))?;
+        .map_err(|error| t!("RenderGraph.Error.NotUtf8", error = error.to_string()).to_string())?;
     document::decode(&text, model::registry())
 }
 
