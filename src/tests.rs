@@ -449,7 +449,11 @@ fn pin_spacing_is_saved_with_the_graph_and_files_without_it_load_unspaced() {
     let off = RenderDocument::from_asset(&asset, &registry);
     assert!(!off.as_ref().to_asset(&registry).space_pins);
     let text = crate::document::encode(&off.as_ref(), &registry);
-    assert!(!crate::document::decode(&text, &registry).unwrap().space_pins);
+    assert!(
+        !crate::document::decode(&text, &registry)
+            .unwrap()
+            .space_pins
+    );
     // A file from before the option has no key: its nodes were placed without the
     // room, so it opens unspaced.
     let old = r#"{"format_version":1,"nodes":[{"id":"start","kind":"core.on_frame_start","position":[0,0]}],"connections":[]}"#;
@@ -657,7 +661,10 @@ fn collapsing_nothing_is_refused() {
 
 #[test]
 fn quiet_pins_are_the_host_supplied_and_previous_frame_ones() {
-    assert!(model::pin_is_quiet("scene:render_environment", "render_environment"));
+    assert!(model::pin_is_quiet(
+        "scene:render_environment",
+        "render_environment"
+    ));
     assert!(model::pin_is_quiet("buf:scenedb.rows", "scenedb.rows"));
     assert!(model::pin_is_quiet("depth:depth", "depth (prev frame)"));
     assert!(!model::pin_is_quiet("tex:pre_aa", "pre_aa"));
