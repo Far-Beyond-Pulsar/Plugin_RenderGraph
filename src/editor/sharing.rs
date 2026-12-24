@@ -224,7 +224,12 @@ fn graph_from_model(model: &Value, current: &GraphDescription) -> GraphDescripti
     }
 
     graph.nodes.clear();
-    for (id, node) in model.get("nodes").and_then(Value::as_object).into_iter().flatten() {
+    for (id, node) in model
+        .get("nodes")
+        .and_then(Value::as_object)
+        .into_iter()
+        .flatten()
+    {
         // A node without its id was removed while a field of it was written.
         if node.get("id").is_none() {
             continue;

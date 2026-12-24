@@ -86,7 +86,10 @@ mod tests {
         let registry = base_registry();
         for (path, text) in graphs() {
             let asset = GraphAsset::from_json(text).unwrap_or_else(|e| panic!("{path}: {e}"));
-            assert!(!asset.name.is_empty() && !asset.description.is_empty(), "{path} is described");
+            assert!(
+                !asset.name.is_empty() && !asset.description.is_empty(),
+                "{path} is described"
+            );
             assert!(
                 !asset.comments.is_empty(),
                 "{path} explains itself with comment boxes"
@@ -95,7 +98,11 @@ mod tests {
             let document = decode(text, &registry).unwrap_or_else(|e| panic!("{path}: {e}"));
             assert_eq!(document.main.nodes.len(), asset.nodes.len(), "{path}");
             // Helio's validation: nothing that stops the graph from building.
-            assert_eq!(model::problems(&asset, &registry), Vec::<String>::new(), "{path}");
+            assert_eq!(
+                model::problems(&asset, &registry),
+                Vec::<String>::new(),
+                "{path}"
+            );
         }
     }
 
