@@ -8,8 +8,7 @@ use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 use std::sync::Arc;
 
 use helio_core::graph::ports::{
-    check, run_set, BindErrorKind, Binding, Bindings, ColumnType, Direction, Node, PortDecl,
-    Source,
+    check, run_set, BindErrorKind, Binding, Bindings, ColumnType, Direction, Node, PortDecl, Source,
 };
 use helio_graph_asset::core_nodes::{ON_FRAME_START, OUTPUT};
 use helio_graph_asset::v2::{BindingRecord, ColumnRecord, NodeBindings};
