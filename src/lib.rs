@@ -1,15 +1,14 @@
 //! # Render Graph Editor
 //!
-//! Builds Helio render pipelines visually on the shared Graphy canvas
-//! (`graphy-gpui`): nodes are render stages and resources, pins are textures,
-//! depth, buffers and host inputs, and the document is a `.rendergraph` asset that
-//! `helio_graph_asset` compiles into a `RenderGraph`.
+//! Builds Helio render pipelines as a table: passes in run order (grouped into
+//! collapsible groups) down the side, the buffers they are wired to across the
+//! top, and a mark where a pass reads or writes one. The document is a
+//! `.rendergraph` [`helio_graph_asset::GraphAsset`].
 //!
-//! The Graphy canvas owns the one editable document ([`document`]); this crate is
-//! the render graph domain on top of it: the node catalogue and dynamic Helio
-//! pins ([`model`], [`profile`]), the `.rendergraph` boundary ([`document`]), the
-//! editor chrome ([`editor`], [`view`]), the Sections and Buffers panels and the
-//! pipeline preview.
+//! [`model`] is what the table shows and the edits it makes, [`layout`] its
+//! precomputed geometry, [`table`] the virtualized drawing, [`panels`] and
+//! [`dialogs`] the chrome, [`document`] the file boundary and [`seam`] the
+//! Helio API still being converted to typed bindings.
 //!
 //! A project's `.rendergraph` assets are what the level editor's World Settings
 //! asset picker offers as render pipelines, next to the ones providers offer.
@@ -24,18 +23,17 @@ use ui::dock::PanelView;
 
 rust_i18n::i18n!("locales", fallback = "en");
 
-mod buffers_panel;
-mod collapse;
+mod dialogs;
 pub mod document;
 pub mod editor;
 /// The plugin's example graphs, served as `examples/` in its folder.
 mod examples;
+pub mod layout;
 pub mod model;
+mod panels;
 mod preview;
-pub mod profile;
-mod sections_panel;
-mod theme;
-mod view;
+mod seam;
+mod table;
 
 #[cfg(test)]
 mod tests;
@@ -45,24 +43,12 @@ const EXTENSION: &str = helio_graph_asset::EXTENSION;
 const FILE_TYPE: &str = "rendergraph";
 const EDITOR: &str = "render-graph-editor";
 
-/// Starts learning the pins of Helio's nodes from their passes, once, in the
-/// background, on the engine's device (the window's: the render runtimes'
-/// `RenderRuntimes::device`, so no second device is made), so they are ready by
-/// the time a graph is opened.
-fn start_pin_probe() {
-    static START: std::sync::Once = std::sync::Once::new();
-    START.call_once(|| {
-        engine_backend::subsystems::render::helio_renderer::pipelines::start_graph_pin_probe();
-    });
-}
-
 /// Opens an editor on the render graph at `file_path`.
 pub(crate) fn open_editor(
     file_path: PathBuf,
     window: &mut Window,
     cx: &mut App,
 ) -> Entity<editor::RenderGraphEditor> {
-    start_pin_probe();
     cx.new(|cx| editor::RenderGraphEditor::open(file_path, window, cx))
 }
 
@@ -124,7 +110,6 @@ impl EditorPlugin for RenderBpsPlugin {
     }
 
     fn on_load(&mut self) {
-        start_pin_probe();
         log::info!("Render Graph Editor plugin loaded");
     }
 }

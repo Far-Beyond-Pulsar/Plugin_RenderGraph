@@ -1,119 +1,164 @@
-//! The Render Graph editor: one document on the shared Graphy canvas.
+//! The Render Graph editor: one [`GraphAsset`] shown as a table of passes (in
+//! run order) by columns (the buffers they are wired to).
 //!
-//! The document is a main graph and one graph per section. Each is a Graphy
-//! `GraphDescription` owned by its `GraphCanvas` entity; there is no other
-//! editable copy. Edits are `GraphCommand` batches the canvas applies and reports
-//! as `CanvasEvent::Edited`, which is where undo, dirty state and the status line
-//! hook in. `.rendergraph` text is read once at load ([`crate::document::decode`])
-//! and written from the document at save ([`crate::document::encode`]); validation
-//! and the preview read the same graphs through a [`DocRef`].
+//! The asset is the only editable state. Every change goes through
+//! [`RenderGraphEditor::edit`], which records an undo step and resolves the
+//! table and its layout once; drawing and scrolling only read them.
 
-use rust_i18n::t;
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::path::PathBuf;
-use std::sync::{Arc, RwLock};
+use std::rc::Rc;
+use std::sync::{Arc, Mutex};
+use std::time::{Duration, Instant};
 
+use engine_backend::subsystems::render::helio_renderer::pipelines;
 use gpui::*;
-use graphy::{GraphCommand, GraphDescription, Position};
-use graphy_gpui::canvas::{system_fonts, CanvasEvent, GraphCanvas};
-use graphy_gpui::{Action, GraphProfile as _, MenuTarget};
-use graphy_render::Vec2;
+use helio_graph_asset::{GraphAsset, NodeRegistry};
 use plugin_editor_api::{DocumentId, History, SharedHistory, UndoEntry, UndoService};
+use rust_i18n::t;
 use serde_json::Value;
 use ui::dock::{Panel, PanelEvent};
 use ui::input::{InputEvent, InputState};
-use ui::workspace::Workspace;
-use uuid::Uuid;
+use ui::scroll::ScrollbarState;
 
-use crate::collapse::collapse as document_collapse;
-use crate::document::{self, DocRef, GraphRef, RenderDocument};
-use crate::model;
+use crate::document;
+use crate::layout::{Filter, TableLayout};
+use crate::model::{self, Item, Place, Resolved};
 use crate::preview::PipelinePreview;
-use crate::profile::{RenderProfile, SectionNames, MENU_COLLAPSE, MENU_EXPAND};
+use crate::seam;
+use crate::table::TableScroll;
 
-mod sharing;
+pub(crate) mod sharing;
 
-/// Grid the canvas snaps nodes and comments to.
-pub const GRID: f64 = 10.0;
+/// Undo steps kept per document.
+const UNDO_LIMIT: usize = 100;
+/// How often the GPU times shown in the table are read.
+const TIMING_INTERVAL: Duration = Duration::from_millis(500);
 
-pub(crate) fn snap(v: f64) -> f64 {
-    (v / GRID).round() * GRID
-}
-
-/// One undoable edit of a graph: the change set to revert and the commands to
-/// replay.
-#[derive(Debug, Clone)]
+/// One undoable edit: the document before and after, as keyed JSON.
 pub struct Command {
-    pub label: String,
-    pub commands: Vec<GraphCommand>,
-    pub changes: graphy::ChangeSet,
+    /// A key of the plugin's locale file.
+    pub label: &'static str,
+    pub before: Value,
+    pub after: Value,
 }
 
 impl UndoEntry for Command {
-    /// `label` is a key of this plugin's locale file for its own edits, else
-    /// the canvas's fixed English name; either is translated when shown.
     fn label(&self) -> String {
-        if self.label.starts_with("RenderGraph.") {
-            rust_i18n::t!(self.label.as_str()).into_owned()
-        } else {
-            ui_common::canvas_edits::canvas_edit_label(&self.label)
-        }
+        t!(self.label).into_owned()
     }
 }
 
-/// What the status line says.
 #[derive(Clone, Debug)]
 pub struct Status {
     pub is_error: bool,
     pub text: String,
 }
 
-/// One graph of the document: the main graph or a section.
-pub struct GraphTab {
-    /// `""` for the main graph, the section id otherwise.
-    pub id: String,
-    pub name: String,
-    /// Node ids in authoring order (see [`GraphRef::order`]).
-    pub order: Vec<String>,
-    pub canvas: Entity<GraphCanvas>,
-    pub history: SharedHistory<Command>,
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum Load {
+    Loading,
+    Failed(String),
+    Ready,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum Compiled {
+    Pending,
+    Ok { left_out: usize },
+    Failed,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Menu {
+    File,
+    Edit,
+    Problems,
+}
+
+/// What a dialog is open for.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum Overlay {
+    AddPass(Place),
+    Reorder,
+    /// Choosing what a port is wired to.
+    Pick {
+        pass: String,
+        port: &'static str,
+    },
+}
+
+/// What the inline text field is editing.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum Editing {
+    Group(String),
+    Note(String),
+    Param {
+        pass: String,
+        key: String,
+    },
+    /// Naming the column an output writes.
+    Column {
+        pass: String,
+        port: &'static str,
+    },
+}
+
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum LeftTab {
+    #[default]
+    Buffers,
+    Parameters,
+}
+
+/// The GPU times last read from the preview renderer.
+#[derive(Clone, Debug, Default)]
+pub struct Timings {
+    pub total: Option<f32>,
+    pub by_name: HashMap<&'static str, f32>,
 }
 
 pub struct RenderGraphEditor {
     pub(crate) file: PathBuf,
-    /// The plugin folder serving `file` when the project cannot change it
-    /// (`plugins/pulsar.default_pipelines`): saving writes a copy into the
-    /// project instead ([`Self::save_copy`]).
+    /// The mount serving the file when it cannot be written.
     pub(crate) read_only: Option<String>,
-    pub(crate) load_error: Option<String>,
-    pub(crate) loading: bool,
-    format_version: u32,
-    name: String,
-    description: String,
-    /// The graph-wide pin spacing option, applied to every canvas.
-    space_pins: bool,
-    /// Quiet pins (host inputs, SceneDB buffers, previous-frame reads) are hidden
-    /// while nothing is wired to them. A view option, not saved with the graph.
-    hide_quiet_pins: bool,
-    /// An option changed since the last save (it is not an undoable edit).
-    options_dirty: bool,
-    pub(crate) tabs: Vec<GraphTab>,
-    /// Indices into `tabs` of the graphs shown as tabs; the main graph is always first.
-    pub(crate) open: Vec<usize>,
-    pub(crate) active: usize,
-    pub(crate) profile: Option<Arc<RenderProfile>>,
-    section_names: SectionNames,
-    pub(crate) status: Option<Status>,
-    pub(crate) undo_service: Option<UndoService>,
-    pub(crate) workspace: Option<Entity<Workspace>>,
+    pub(crate) load: Load,
+    pub(crate) registry: Arc<NodeRegistry>,
+    pub(crate) asset: GraphAsset,
+    /// The document as on disk.
+    saved: GraphAsset,
+    pub(crate) view: Rc<Resolved>,
+    pub(crate) layout: Rc<TableLayout>,
+    pub(crate) history: SharedHistory<Command>,
+    undo_service: Option<UndoService>,
     pub(crate) preview: Option<Entity<PipelinePreview>>,
+    _share: ui::collab::ModelShare,
     pub(crate) focus_handle: FocusHandle,
 
-    pub(crate) editing_comment: Option<usize>,
-    pub(crate) comment_input: Entity<InputState>,
-    /// Counts changes taken from others, for inputs that must show them.
-    pub(crate) peer_revision: u64,
-    pub(crate) share: ui::collab::ModelShare,
+    pub(crate) filter: Filter,
+    pub(crate) folded: HashSet<String>,
+    pub(crate) selected: Vec<String>,
+    pub(crate) hover: Option<(usize, usize)>,
+    pub(crate) show_left: bool,
+    pub(crate) show_right: bool,
+    pub(crate) left_tab: LeftTab,
+    pub(crate) menu: Option<Menu>,
+    pub(crate) overlay: Option<Overlay>,
+    pub(crate) editing: Option<Editing>,
+    /// The order being edited in the Reorder dialog.
+    pub(crate) draft: Vec<Item>,
+    pub(crate) compiled: Compiled,
+    pub(crate) status: Option<Status>,
+    pub(crate) timings: Timings,
+    polled: Instant,
+
+    pub(crate) search: Entity<InputState>,
+    pub(crate) palette: Entity<InputState>,
+    pub(crate) buffer_search: Entity<InputState>,
+    pub(crate) field: Entity<InputState>,
+
+    pub(crate) scroll: TableScroll,
+    pub(crate) scrollbar: ScrollbarState,
     _subscriptions: Vec<Subscription>,
 }
 
@@ -145,990 +190,688 @@ impl Panel for RenderGraphEditor {
         );
         div().text_sm().child(title).into_any_element()
     }
+
+    fn set_active(&mut self, active: bool, _window: &mut Window, cx: &mut App) {
+        let shown = active && self.show_right;
+        if let Some(preview) = &self.preview {
+            preview.update(cx, |preview, _| preview.set_shown(shown));
+        }
+    }
+}
+
+fn text_input(
+    window: &mut Window,
+    cx: &mut Context<RenderGraphEditor>,
+    placeholder: &str,
+) -> Entity<InputState> {
+    let placeholder = placeholder.to_string();
+    cx.new(|cx| InputState::new(window, cx).placeholder(placeholder))
 }
 
 impl RenderGraphEditor {
-    /// Opens the render graph at `file`. It loads in the background (the node
-    /// registry waits for the pin probe), so the editor first shows that it is
-    /// loading.
+    /// Opens the graph at `file`; it loads in the background.
     pub fn open(file: PathBuf, window: &mut Window, cx: &mut Context<Self>) -> Self {
-        let comment_input = cx.new(|cx| {
-            InputState::new(window, cx)
-                .placeholder(t!("RenderGraph.CommentPlaceholder").to_string())
-        });
+        let search = text_input(window, cx, &t!("RenderGraph.Search.Placeholder"));
+        let palette = text_input(window, cx, &t!("RenderGraph.Palette.Placeholder"));
+        let buffer_search = text_input(window, cx, &t!("RenderGraph.Buffers.Search"));
+        let field = text_input(window, cx, "");
         let mut subscriptions = Vec::new();
-        subscriptions.push(cx.subscribe_in(
-            &comment_input,
-            window,
-            |this, _input, event: &InputEvent, _window, cx| {
-                if matches!(event, InputEvent::Blur | InputEvent::PressEnter { .. }) {
-                    this.finish_comment_editing(cx);
+        // The searches only filter what is drawn.
+        for input in [&search, &palette, &buffer_search] {
+            subscriptions.push(cx.subscribe(input, |_, _, event: &InputEvent, cx| {
+                if matches!(event, InputEvent::Change) {
+                    cx.notify();
                 }
-            },
-        ));
+            }));
+        }
+        subscriptions.push(cx.subscribe(&field, |editor, _, event: &InputEvent, cx| {
+            if matches!(event, InputEvent::PressEnter { .. } | InputEvent::Blur) {
+                editor.commit_editing(cx);
+            }
+        }));
         let read_only = engine_fs::virtual_fs::mount_of(&file);
         let share = ui::collab::share_model(sharing::SHARED_FIELDS, window, cx);
+        let status = read_only.as_ref().map(|mount| Status {
+            is_error: false,
+            text: t!("RenderGraph.Status.ReadOnly", mount = mount).to_string(),
+        });
         let editor = Self {
             file: file.clone(),
-            status: read_only.as_ref().map(|mount| Status {
-                is_error: false,
-                text: t!("RenderGraph.Status.ReadOnly", mount = mount).to_string(),
-            }),
-            read_only,
-            load_error: None,
-            loading: true,
-            format_version: helio_graph_asset::FORMAT_VERSION,
-            name: String::new(),
-            description: String::new(),
-            space_pins: true,
-            hide_quiet_pins: false,
-            options_dirty: false,
-            tabs: Vec::new(),
-            open: Vec::new(),
-            active: 0,
-            profile: None,
-            section_names: Arc::new(RwLock::new(HashMap::new())),
+            read_only: read_only.clone(),
+            load: Load::Loading,
+            registry: Arc::new(NodeRegistry::new()),
+            asset: GraphAsset::default(),
+            saved: GraphAsset::default(),
+            view: Rc::default(),
+            layout: Rc::default(),
+            history: Arc::new(Mutex::new(History::with_capacity(UNDO_LIMIT))),
             undo_service: None,
-            workspace: None,
             preview: None,
+            _share: share,
             focus_handle: cx.focus_handle(),
-            editing_comment: None,
-            comment_input,
-            peer_revision: 0,
-            share,
+            filter: Filter::All,
+            folded: HashSet::new(),
+            selected: Vec::new(),
+            hover: None,
+            show_left: true,
+            show_right: true,
+            left_tab: LeftTab::default(),
+            menu: None,
+            overlay: None,
+            editing: None,
+            draft: Vec::new(),
+            compiled: Compiled::Pending,
+            status,
+            timings: Timings::default(),
+            polled: Instant::now(),
+            search,
+            palette,
+            buffer_search,
+            field,
+            scroll: TableScroll::default(),
+            scrollbar: ScrollbarState::default(),
             _subscriptions: subscriptions,
         };
-        cx.spawn_in(window, async move |this, cx| {
-            let loaded = cx
-                .background_executor()
-                .spawn(async move { load(&file) })
-                .await;
-            let _ = this.update_in(cx, |this, window, cx| this.finish_load(loaded, window, cx));
-        })
-        .detach();
+        editor.read_file(window, cx);
         editor
     }
 
-    /// An editor that shows why the file could not be opened.
-    pub fn with_error(
-        file: PathBuf,
-        error: String,
-        cx: &mut Context<Self>,
-        window: &mut Window,
-    ) -> Self {
-        let mut editor = Self::open(file, window, cx);
-        editor.loading = false;
-        editor.load_error = Some(error);
-        editor
+    fn read_file(&self, window: &mut Window, cx: &mut Context<Self>) {
+        let file = self.file.clone();
+        let writable = self.read_only.is_none();
+        cx.spawn_in(window, async move |this, cx| {
+            let loaded = cx
+                .background_executor()
+                .spawn(async move {
+                    let registry = pipelines::graph_node_registry();
+                    let loaded = document::load(&file, writable, &registry);
+                    (registry, loaded)
+                })
+                .await;
+            let _ = this.update_in(cx, |this, window, cx| {
+                let (registry, loaded) = loaded;
+                this.finish_load(registry, loaded, window, cx);
+            });
+        })
+        .detach();
     }
 
     fn finish_load(
         &mut self,
-        loaded: Result<RenderDocument, String>,
-        window: &mut Window,
+        registry: NodeRegistry,
+        loaded: Result<document::Loaded, String>,
+        _window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        self.loading = false;
         match loaded {
-            Ok(doc) => self.install(doc, window, cx),
+            Ok(loaded) => {
+                self.registry = Arc::new(registry);
+                self.asset = loaded.asset;
+                self.saved = self.asset.clone();
+                if !loaded.notes.is_empty() {
+                    self.status = Some(Status {
+                        is_error: false,
+                        text: loaded.notes.join("; "),
+                    });
+                }
+                self.history = Arc::new(Mutex::new(History::with_capacity(UNDO_LIMIT)));
+                self.adopt_history();
+                if self.preview.is_none() {
+                    let preview = cx.new(PipelinePreview::new);
+                    self._subscriptions
+                        .push(cx.observe(&preview, |editor, _, cx| editor.poll_timings(cx)));
+                    self.preview = Some(preview);
+                }
+                self.load = Load::Ready;
+                self.compiled = Compiled::Pending;
+                self.refresh(cx);
+            }
             Err(error) => {
                 tracing::error!("Failed to open render graph {:?}: {error}", self.file);
-                self.load_error = Some(error);
+                self.load = Load::Failed(error);
+                cx.notify();
             }
         }
+    }
+
+    pub(crate) fn is_ready(&self) -> bool {
+        self.load == Load::Ready
+    }
+
+    pub(crate) fn reload(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        self.load = Load::Loading;
+        self.read_file(window, cx);
         cx.notify();
     }
 
-    /// Takes the graphs of the decoded document: from here on the canvases own them.
-    fn install(&mut self, doc: RenderDocument, window: &mut Window, cx: &mut Context<Self>) {
-        let RenderDocument {
-            format_version,
-            name,
-            description,
-            space_pins,
-            main,
-            main_order,
-            sections,
-        } = doc;
-        self.format_version = format_version;
-        self.name = name;
-        self.description = description;
-        self.space_pins = space_pins;
-        *self
-            .section_names
-            .write()
-            .unwrap_or_else(|e| e.into_inner()) = sections
-            .iter()
-            .map(|s| (s.id.clone(), s.name.clone()))
-            .collect();
-        let profile = Arc::new(RenderProfile::new(
-            model::registry().clone(),
-            self.section_names.clone(),
-        ));
-        self.profile = Some(profile.clone());
-
-        let mut graphs = vec![(String::new(), self.display_name(), main, main_order)];
-        graphs.extend(
-            sections
-                .into_iter()
-                .map(|s| (s.id, s.name, s.graph, s.order)),
-        );
-        for (id, name, graph, order) in graphs {
-            self.add_graph_tab(id, name, graph, order, window, cx);
-        }
-        self.open = vec![0];
-        self.active = 0;
-        if let Some(service) = self.undo_service.clone() {
-            self.adopt_histories(&service);
-        }
-        self.initialize_workspace(window, cx);
-    }
-
-    /// Gives a graph of the document its canvas.
-    fn add_graph_tab(
-        &mut self,
-        id: String,
-        name: String,
-        graph: GraphDescription,
-        order: Vec<String>,
-        window: &mut Window,
-        cx: &mut Context<Self>,
-    ) {
-        let Some(profile) = self.profile.clone() else {
-            return;
-        };
-        let canvas = cx.new(|cx| {
-            GraphCanvas::new(
-                graph,
-                profile,
-                system_fonts(),
-                crate::theme::graph_theme(cx),
-                cx,
-            )
-            .expect("the bundled canvas font parses")
-        });
-        let (space_pins, hide_quiet) = (self.space_pins, self.hide_quiet_pins);
-        canvas.update(cx, |canvas, cx| {
-            canvas.set_space_pins(space_pins, cx);
-            canvas.set_hide_quiet_pins(hide_quiet, cx);
-        });
-        let tab_id = id.clone();
-        cx.subscribe_in(
-            &canvas,
-            window,
-            move |this, _canvas, event: &CanvasEvent, window, cx| {
-                this.on_canvas_event(&tab_id, event, window, cx)
-            },
-        )
-        .detach();
-        let history: SharedHistory<Command> =
-            Arc::new(std::sync::Mutex::new(History::with_capacity(100)));
+    fn adopt_history(&self) {
         if let Some(service) = &self.undo_service {
-            let document = DocumentId::for_path(&self.file);
-            service.adopt(&DocumentId::new(format!("{document}#{id}")), &history);
-        }
-        self.tabs.push(GraphTab {
-            id,
-            name,
-            order,
-            canvas,
-            history,
-        });
-    }
-
-    fn display_name(&self) -> String {
-        if self.name.is_empty() {
-            t!("RenderGraph.Main").to_string()
-        } else {
-            self.name.clone()
+            service.adopt(&DocumentId::for_path(&self.file), &self.history);
         }
     }
 
-    // ── The document ───────────────────────────────────────────────────────
-
-    /// Reads the document: the main graph and each section, borrowed from their
-    /// canvases. This is what saving, validation and the preview see.
-    pub(crate) fn with_doc<R>(&self, cx: &App, f: impl FnOnce(&DocRef<'_>) -> R) -> R {
-        let contained: Vec<Vec<Vec<String>>> = self
-            .tabs
-            .iter()
-            .map(|tab| contained_nodes(tab.canvas.read(cx)))
-            .collect();
-        let mut refs = self
-            .tabs
-            .iter()
-            .zip(&contained)
-            .map(|(tab, contained)| GraphRef {
-                id: &tab.id,
-                name: &tab.name,
-                graph: tab.canvas.read(cx).graph(),
-                order: &tab.order,
-                contained: Some(contained),
-            });
-        let main = refs.next().expect("a document has a main graph");
-        let doc = DocRef {
-            format_version: self.format_version,
-            name: &self.name,
-            description: &self.description,
-            space_pins: self.space_pins,
-            main,
-            sections: refs.collect(),
-        };
-        f(&doc)
-    }
-
-    pub(crate) fn active_tab(&self) -> Option<&GraphTab> {
-        self.tabs.get(self.active)
-    }
-
-    pub(crate) fn active_canvas(&self) -> Option<&Entity<GraphCanvas>> {
-        self.active_tab().map(|tab| &tab.canvas)
-    }
-
-    pub(crate) fn tab_index(&self, id: &str) -> Option<usize> {
-        self.tabs.iter().position(|tab| tab.id == id)
-    }
-
-    /// `(id, name, nodes inside)` of each section, in document order.
-    pub fn sections(&self, cx: &App) -> Vec<(String, String, usize)> {
-        self.tabs
-            .iter()
-            .skip(1)
-            .map(|tab| {
-                // Entry and exit are not passes.
-                let nodes = tab
-                    .canvas
-                    .read(cx)
-                    .graph()
-                    .nodes
-                    .values()
-                    .filter(|n| {
-                        !matches!(
-                            n.node_type.as_str(),
-                            document::ENTRY_TYPE | document::EXIT_TYPE
-                        )
-                    })
-                    .count();
-                (tab.id.clone(), tab.name.clone(), nodes)
-            })
-            .collect()
+    pub fn set_undo_service(&mut self, service: UndoService) {
+        self.undo_service = Some(service);
+        self.adopt_history();
     }
 
     pub fn is_dirty(&self) -> bool {
-        self.options_dirty
-            || self
-                .tabs
-                .iter()
-                .any(|tab| plugin_editor_api::undo::lock(&tab.history).is_dirty())
+        self.is_ready() && self.asset != self.saved
     }
 
-    // ── Tabs ───────────────────────────────────────────────────────────────
+    // ── Editing ─────────────────────────────────────────────────────────────
 
-    /// Shows the section `id` as a tab and makes it the active graph.
-    pub fn open_section(&mut self, id: &str, cx: &mut Context<Self>) {
-        let Some(index) = self.tab_index(id) else {
-            return;
+    /// Resolves the document again. Call after it changes.
+    pub(crate) fn refresh(&mut self, cx: &mut Context<Self>) {
+        self.view = Rc::new(model::resolve(&self.asset, &self.registry));
+        let view = self.view.clone();
+        self.selected.retain(|id| view.pass_index(id).is_some());
+        self.hover = None;
+        self.relayout(cx);
+    }
+
+    /// Lays the table out again (the filter or a fold changed).
+    pub(crate) fn relayout(&mut self, cx: &mut Context<Self>) {
+        let view = self.view.clone();
+        let timings = &self.timings;
+        let cost = |p: usize| {
+            timings
+                .by_name
+                .get(seam::timing_name(&view.passes[p].kind))
+                .copied()
         };
-        if !self.open.contains(&index) {
-            self.open.push(index);
-        }
-        self.activate(index, cx);
-    }
-
-    pub(crate) fn activate(&mut self, index: usize, cx: &mut Context<Self>) {
-        if index < self.tabs.len() {
-            self.active = index;
-            self.editing_comment = None;
-            cx.notify();
-        }
-    }
-
-    pub(crate) fn close_tab(&mut self, index: usize, cx: &mut Context<Self>) {
-        if index == 0 {
-            return;
-        }
-        self.open.retain(|open| *open != index);
-        if self.active == index {
-            self.active = 0;
-        }
+        self.layout = Rc::new(TableLayout::build(
+            &self.asset,
+            &view,
+            self.filter,
+            &self.folded,
+            cost,
+        ));
         cx.notify();
     }
 
-    // ── Undo ───────────────────────────────────────────────────────────────
-
-    /// Gives every graph's history to the host, keyed by the graph of this file.
-    pub fn set_undo_service(&mut self, service: UndoService) {
-        self.adopt_histories(&service);
-        self.undo_service = Some(service);
-    }
-
-    fn adopt_histories(&self, service: &UndoService) {
-        let document = DocumentId::for_path(&self.file);
-        for tab in &self.tabs {
-            let graph = DocumentId::new(format!("{document}#{}", tab.id));
-            service.adopt(&graph, &tab.history);
-        }
-    }
-
-    pub fn undo(&mut self, cx: &mut Context<Self>) {
-        let Some(tab) = self.active_tab() else {
-            return;
-        };
-        let (history, canvas) = (tab.history.clone(), tab.canvas.clone());
-        let undone = plugin_editor_api::undo::lock(&history)
-            .undo(|command| {
-                canvas.update(cx, |canvas, cx| {
-                    // In a session others edit this graph: take back only what is
-                    // still as this edit left it.
-                    if ui::collab::Shared::get(cx).is_some() {
-                        let own = command.changes.still_mine(canvas.graph());
-                        canvas.undo_changes(&own, cx)
-                    } else {
-                        canvas.undo_changes(&command.changes, cx)
-                    }
-                });
-                true
-            })
-            .is_some();
-        if undone {
-            self.after_edit(cx);
-        }
-    }
-
-    pub fn redo(&mut self, cx: &mut Context<Self>) {
-        let Some(tab) = self.active_tab() else {
-            return;
-        };
-        let (history, canvas) = (tab.history.clone(), tab.canvas.clone());
-        let redone = plugin_editor_api::undo::lock(&history)
-            .redo(|command| {
-                canvas
-                    .update(cx, |canvas, cx| canvas.redo_commands(&command.commands, cx))
-                    .is_ok()
-            })
-            .is_some();
-        if redone {
-            self.after_edit(cx);
-        }
-    }
-
-    fn after_edit(&mut self, cx: &mut Context<Self>) {
-        cx.notify();
-    }
-
-    // ── Canvas events ──────────────────────────────────────────────────────
-
-    fn on_canvas_event(
+    /// Applies `change` to the document as one undo step, writing the bindings
+    /// it leaves to default.
+    pub(crate) fn edit<R>(
         &mut self,
-        tab_id: &str,
-        event: &CanvasEvent,
-        window: &mut Window,
+        label: &'static str,
         cx: &mut Context<Self>,
-    ) {
-        match event {
-            CanvasEvent::Edited {
-                label,
-                commands,
-                changes,
-            } => {
-                if let Some(index) = self.tab_index(tab_id) {
-                    let mut history = plugin_editor_api::undo::lock(&self.tabs[index].history);
-                    history.push(Command {
-                        label: (*label).to_string(),
-                        commands: commands.clone(),
-                        changes: changes.clone(),
-                    });
-                    history.seal();
-                }
-                self.after_edit(cx);
-            }
-            CanvasEvent::Rejected(why) => tracing::warn!("graph edit rejected: {why}"),
-            CanvasEvent::SelectionChanged => cx.notify(),
-            CanvasEvent::ViewChanged => {}
-            CanvasEvent::Request(action) => self.on_canvas_request(action.clone(), window, cx),
-            CanvasEvent::NodePicked {
-                definition,
-                graph_pos,
-                source,
-            } => self.place_picked(definition, *graph_pos, source.clone(), cx),
+        change: impl FnOnce(&mut GraphAsset) -> R,
+    ) -> Option<R> {
+        if !self.is_ready() {
+            return None;
         }
-    }
-
-    fn on_canvas_request(&mut self, action: Action, window: &mut Window, cx: &mut Context<Self>) {
-        match action {
-            Action::OpenGraph(target) => {
-                // The double-click lands while the canvas is updating.
-                let editor = cx.weak_entity();
-                let window_handle = window.window_handle();
-                cx.defer(move |cx| {
-                    let _ = cx.update_window(window_handle, |_, _, cx| {
-                        let _ = editor
-                            .update(cx, |editor, cx| editor.open_section(&target.graph_id, cx));
-                    });
-                });
-            }
-            Action::CommentActivated(index) => self.start_comment_editing(index, window, cx),
-            Action::Custom { id, target } => self.run_menu_command(&id, &target, window, cx),
-            Action::ConnectionRefused(why) => tracing::debug!("connection refused: {why}"),
-            _ => {}
+        // Wiring the file left to default is written first, so this edit
+        // cannot rewire it.
+        let mut asset = self.asset.clone();
+        model::materialize(&mut asset, &self.registry);
+        let unchanged = sharing::to_model(&asset);
+        let result = change(&mut asset);
+        model::materialize(&mut asset, &self.registry);
+        let after = sharing::to_model(&asset);
+        if unchanged == after {
+            return Some(result);
         }
-    }
-
-    /// Runs a render graph entry of a node menu (the profile lists them).
-    fn run_menu_command(
-        &mut self,
-        id: &str,
-        target: &MenuTarget,
-        window: &mut Window,
-        cx: &mut Context<Self>,
-    ) {
-        match id {
-            MENU_COLLAPSE => self.collapse_selection(target, window, cx),
-            MENU_EXPAND => {
-                if let MenuTarget::Node(node) = target {
-                    self.expand_section_node(node, cx);
-                }
-            }
-            _ => {}
-        }
-    }
-
-    // ── Sections ───────────────────────────────────────────────────────────
-
-    /// Moves the selected nodes into a new section, placed by one node.
-    fn collapse_selection(
-        &mut self,
-        target: &MenuTarget,
-        window: &mut Window,
-        cx: &mut Context<Self>,
-    ) {
-        let Some(canvas) = self.active_canvas().cloned() else {
-            return;
-        };
-        let mut selected: Vec<String> = canvas
-            .read(cx)
-            .controller()
-            .selection
-            .nodes
-            .iter()
-            .cloned()
-            .collect();
-        if let MenuTarget::Node(id) = target {
-            if !selected.contains(id) {
-                selected = vec![id.clone()];
-            }
-        }
-        let taken = self.tabs.iter().map(|tab| tab.id.clone()).collect();
-        let collapsed = match document_collapse(canvas.read(cx).graph(), &selected, &taken) {
-            Ok(collapsed) => collapsed,
-            Err(error) => {
-                self.status = Some(Status {
-                    is_error: true,
-                    text: error,
-                });
-                cx.notify();
-                return;
-            }
-        };
-        // The profile titles the placing node from the section's name.
-        self.section_names
-            .write()
-            .unwrap_or_else(|e| e.into_inner())
-            .insert(collapsed.id.clone(), collapsed.name.clone());
-        let (commands, placed) = (collapsed.commands, collapsed.node.id);
-        self.add_graph_tab(
-            collapsed.id,
-            collapsed.name,
-            collapsed.graph,
-            collapsed.order,
-            window,
-            cx,
-        );
-        let _ = canvas.update(cx, |canvas, cx| {
-            canvas.apply("RenderGraph.Undo.CollapseToSection", &commands, cx)
+        let before = sharing::to_model(&self.asset);
+        plugin_editor_api::undo::lock(&self.history).push(Command {
+            label,
+            before,
+            after,
         });
-        canvas.update(cx, |canvas, cx| canvas.select_nodes([placed], cx));
-        cx.notify();
+        plugin_editor_api::undo::lock(&self.history).seal();
+        self.asset = asset;
+        self.compiled = Compiled::Pending;
+        self.status = None;
+        self.refresh(cx);
+        Some(result)
     }
 
-    /// Puts the nodes of the section that `node` places back in the active graph.
-    /// The section stays in the Sections list, so undoing this still finds it.
-    fn expand_section_node(&mut self, node: &str, cx: &mut Context<Self>) {
-        let Some(canvas) = self.active_canvas().cloned() else {
+    pub(crate) fn undo(&mut self, cx: &mut Context<Self>) {
+        self.step(true, cx);
+    }
+
+    pub(crate) fn redo(&mut self, cx: &mut Context<Self>) {
+        self.step(false, cx);
+    }
+
+    fn step(&mut self, undo: bool, cx: &mut Context<Self>) {
+        let history = self.history.clone();
+        let asset = &mut self.asset;
+        let apply = |command: &mut Command| {
+            let (from, to) = if undo {
+                (&command.after, &command.before)
+            } else {
+                (&command.before, &command.after)
+            };
+            let mut model = sharing::to_model(asset);
+            sharing::take_back(&mut model, from, to);
+            *asset = sharing::from_model(&model, asset);
+            true
+        };
+        let mut history = plugin_editor_api::undo::lock(&history);
+        let done = if undo {
+            history.undo(apply)
+        } else {
+            history.redo(apply)
+        };
+        drop(history);
+        if done.is_some() {
+            self.compiled = Compiled::Pending;
+            self.refresh(cx);
+        }
+    }
+
+    pub(crate) fn can_undo(&self) -> bool {
+        plugin_editor_api::undo::lock(&self.history).can_undo()
+    }
+
+    pub(crate) fn can_redo(&self) -> bool {
+        plugin_editor_api::undo::lock(&self.history).can_redo()
+    }
+
+    pub(crate) fn read_only(&self) -> bool {
+        self.read_only.is_some()
+    }
+
+    // ── Actions ─────────────────────────────────────────────────────────────
+
+    pub(crate) fn add_pass(&mut self, kind: &str, place: Place, cx: &mut Context<Self>) {
+        let kind = kind.to_string();
+        if let Some(id) = self.edit("RenderGraph.Edit.AddPass", cx, |asset| {
+            model::add_pass(asset, &kind, &place)
+        }) {
+            self.select(id, cx);
+        }
+        self.overlay = None;
+    }
+
+    pub(crate) fn remove_selected(&mut self, cx: &mut Context<Self>) {
+        let selected = self.selected.clone();
+        if !selected.is_empty() {
+            self.edit("RenderGraph.Edit.Remove", cx, |asset| {
+                model::remove_passes(asset, &selected)
+            });
+        }
+    }
+
+    pub(crate) fn add_group(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let name = t!("RenderGraph.Group.New").to_string();
+        if let Some(id) = self.edit("RenderGraph.Edit.AddGroup", cx, |asset| {
+            model::add_group(asset, &name)
+        }) {
+            self.begin_editing(Editing::Group(id), &name, window, cx);
+        }
+    }
+
+    pub(crate) fn group_selected(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let selected: Vec<String> = self
+            .view
+            .passes
+            .iter()
+            .filter(|p| self.selected.contains(&p.id))
+            .map(|p| p.id.clone())
+            .collect();
+        if selected.is_empty() {
+            return;
+        }
+        // Gathering scattered passes must not break a read.
+        let name = t!("RenderGraph.Group.New").to_string();
+        let mut trial = self.asset.clone();
+        model::group_passes(&mut trial, &selected, &name);
+        if !model::order_is_legal(&self.view, &model::sequence(&trial)) {
+            self.say(true, t!("RenderGraph.Status.GroupBreaks").to_string(), cx);
+            return;
+        }
+        if let Some(id) = self.edit("RenderGraph.Edit.AddGroup", cx, |asset| {
+            model::group_passes(asset, &selected, &name)
+        }) {
+            self.begin_editing(Editing::Group(id), &name, window, cx);
+        }
+    }
+
+    pub(crate) fn add_comment(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let pass = self
+            .selected
+            .first()
+            .cloned()
+            .or_else(|| self.view.passes.first().map(|p| p.id.clone()));
+        let Some(pass) = pass else {
             return;
         };
-        let section = canvas
-            .read(cx)
-            .graph()
-            .nodes
-            .get(node)
-            .and_then(|n| helio_graph_asset::sections::section_id(&n.node_type))
-            .and_then(|id| self.tab_index(id))
-            .map(|index| self.tabs[index].canvas.read(cx).graph().clone());
-        let Some(section) = section else {
+        if let Some(note) = model::note_of(&self.asset, &pass) {
+            let (id, text) = (note.id.clone(), note.text.clone());
+            self.begin_editing(Editing::Note(id), &text, window, cx);
+            return;
+        }
+        if let Some(id) = self.edit("RenderGraph.Edit.AddNote", cx, |asset| {
+            model::add_note(asset, &pass, "")
+        }) {
+            self.begin_editing(Editing::Note(id), "", window, cx);
+        }
+    }
+
+    pub(crate) fn toggle_enabled(&mut self, pass: &str, cx: &mut Context<Self>) {
+        let Some(index) = self.view.pass_index(pass) else {
             return;
         };
-        match crate::collapse::expand(canvas.read(cx).graph(), node, &section) {
-            Ok(commands) => {
-                let _ = canvas.update(cx, |canvas, cx| {
-                    canvas.apply("RenderGraph.Undo.ExpandSection", &commands, cx)
-                });
-            }
-            Err(error) => {
-                self.status = Some(Status {
-                    is_error: true,
-                    text: error,
-                });
-                cx.notify();
-            }
-        }
+        let on = self.view.passes[index]
+            .params
+            .get("enabled")
+            .and_then(Value::as_bool)
+            != Some(false);
+        let pass = pass.to_string();
+        self.edit("RenderGraph.Edit.Toggle", cx, |asset| {
+            model::set_param(asset, &pass, "enabled", on.then_some(Value::from(false)));
+        });
     }
 
-    // ── Node picker ────────────────────────────────────────────────────────
-
-    /// Adds the node picked in the canvas's picker where it was opened, wired to
-    /// the dragged wire's source if there was one.
-    fn place_picked(
+    /// Wires `port` of `pass` to column `column` (`None` disconnects it).
+    pub(crate) fn wire(
         &mut self,
-        definition: &str,
-        graph_pos: Vec2,
-        source: Option<graphy::PinRef>,
+        pass: &str,
+        port: &'static str,
+        column: Option<(String, String)>,
+        previous: bool,
         cx: &mut Context<Self>,
     ) {
-        let at = Position::new(snap(f64::from(graph_pos.x)), snap(f64::from(graph_pos.y)));
-        self.add_node(definition, Vec::new(), at, source, cx);
-        cx.notify();
-    }
-
-    /// Adds a node of the catalogue to the active graph, with `properties` set and
-    /// its pins in line with them, wired from `source` when given. One edit.
-    pub(crate) fn add_node(
-        &mut self,
-        definition: &str,
-        properties: Vec<(String, String)>,
-        at: Position,
-        source: Option<graphy::PinRef>,
-        cx: &mut Context<Self>,
-    ) -> Option<String> {
-        let (profile, canvas) = (self.profile.clone()?, self.active_canvas().cloned()?);
-        let id = Uuid::new_v4().to_string();
-        let mut node = profile.create_node(definition, &id, at)?;
-        for (key, value) in properties {
-            node.properties.insert(key, Value::from(value));
-        }
-        let mut commands = vec![GraphCommand::AddNode(node.clone())];
-        let graph = canvas.read(cx).graph();
-        let mut after = graph.clone();
-        if commands[0].apply(&mut after).is_ok() {
-            commands.extend(profile.pin_commands(&after, &id));
-        }
-        if let Some(source) = source {
-            // The pins may have changed with the properties.
-            let node = after.nodes.get(&id).unwrap_or(&node);
-            commands.extend(graphy_gpui::connect_new_node_commands(
-                &*profile, graph, &source, node,
-            ));
-        }
-        canvas
-            .update(cx, |canvas, cx| canvas.apply("Add node", &commands, cx))
-            .ok()?;
-        Some(id)
-    }
-
-    /// Adds a node at the centre of the active graph's view.
-    pub fn add_node_at_center(
-        &mut self,
-        definition: &str,
-        properties: Vec<(String, String)>,
-        cx: &mut Context<Self>,
-    ) {
-        let Some(canvas) = self.active_canvas().cloned() else {
+        let Some(index) = self.view.pass_index(pass) else {
             return;
         };
-        let canvas_ref = canvas.read(cx);
-        let (pan, zoom) = canvas_ref.view();
-        let vp = canvas_ref.viewport();
-        let centre = Vec2::new(vp.x * 0.5 / zoom - pan.x, vp.y * 0.5 / zoom - pan.y);
-        let at = Position::new(snap(f64::from(centre.x)), snap(f64::from(centre.y)));
-        self.add_node(definition, properties, at, None, cx);
-    }
-
-    // ── Node parameters ────────────────────────────────────────────────────
-
-    /// Sets one parameter of a node from editor text and brings the node's pins in
-    /// line with it, as one edit. No-op when the value is unchanged.
-    pub fn set_node_property(
-        &mut self,
-        node_id: &str,
-        key: &str,
-        value: String,
-        cx: &mut Context<Self>,
-    ) {
-        let (Some(profile), Some(canvas)) = (self.profile.clone(), self.active_canvas().cloned())
+        let Some(decl) = self.view.passes[index]
+            .ports
+            .iter()
+            .find(|p| p.label == port)
         else {
             return;
         };
-        let new = Value::from(value);
-        let graph = canvas.read(cx).graph();
-        let unchanged = graph.nodes.get(node_id).is_some_and(|n| {
-            n.properties
-                .get(key)
-                .is_some_and(|old| model::property_text(old) == model::property_text(&new))
-        });
-        if unchanged {
-            return;
-        }
-        let mut commands = vec![GraphCommand::SetProperty {
-            node: node_id.to_string(),
-            key: key.to_string(),
-            value: Some(new),
-        }];
-        // The node sees its pins as they will be after the edit.
-        let mut after = graph.clone();
-        if commands[0].apply(&mut after).is_ok() {
-            commands.extend(profile.pin_commands(&after, node_id));
-        }
-        let _ = canvas.update(cx, |canvas, cx| {
-            canvas.apply("Edit property", &commands, cx)
-        });
-    }
-
-    pub fn set_zip_tie_straight_length(
-        &mut self,
-        index: usize,
-        value: f64,
-        cx: &mut Context<Self>,
-    ) {
-        let Some(canvas) = self.active_canvas().cloned() else {
-            return;
-        };
-        if canvas
-            .read(cx)
-            .graph()
-            .zip_ties
-            .get(index)
-            .is_some_and(|tie| (tie.straight_length - value).abs() < 1e-6)
-        {
-            return;
-        }
-        let _ = canvas.update(cx, |canvas, cx| {
-            canvas.apply(
-                "Edit zip tie straight section",
-                &[GraphCommand::SetZipTieStraightLength {
-                    index,
-                    length: value,
-                }],
-                cx,
-            )
-        });
-    }
-
-    /// Whether pins are spaced by the smallest node's height (graph-wide).
-    pub fn space_pins(&self) -> bool {
-        self.space_pins
-    }
-
-    /// Turns pin spacing on or off for every graph of the document (the
-    /// toolbar's Space Pins). It is saved with the file, so it dirties the
-    /// document; it changes how the graph is drawn, never what it builds.
-    pub fn set_space_pins(&mut self, on: bool, cx: &mut Context<Self>) {
-        if self.space_pins == on {
-            return;
-        }
-        self.space_pins = on;
-        self.options_dirty = true;
-        for tab in &self.tabs {
-            tab.canvas
-                .update(cx, |canvas, cx| canvas.set_space_pins(on, cx));
-        }
-        cx.notify();
-    }
-
-    /// Whether pins nothing is wired to are hidden when they are quiet ones.
-    pub fn hide_quiet_pins(&self) -> bool {
-        self.hide_quiet_pins
-    }
-
-    /// Hides or shows the quiet pins of every graph (the toolbar's Wired Pins).
-    /// A view option: it changes neither the file nor what the graph builds.
-    pub fn set_hide_quiet_pins(&mut self, on: bool, cx: &mut Context<Self>) {
-        if self.hide_quiet_pins == on {
-            return;
-        }
-        self.hide_quiet_pins = on;
-        for tab in &self.tabs {
-            tab.canvas
-                .update(cx, |canvas, cx| canvas.set_hide_quiet_pins(on, cx));
-        }
-        cx.notify();
-    }
-
-    /// Arranges the active graph (the toolbar's Auto Layout).
-    pub fn auto_layout(&mut self, cx: &mut Context<Self>) {
-        let Some(canvas) = self.active_canvas().cloned() else {
-            return;
-        };
-        let commands = model::auto_layout_graph(canvas.read(cx).graph(), self.space_pins);
-        if !commands.is_empty() {
-            let _ = canvas.update(cx, |canvas, cx| canvas.apply("Auto layout", &commands, cx));
-        }
-    }
-
-    // ── Comments ───────────────────────────────────────────────────────────
-
-    /// Adds a comment at the centre of the view, around the selected nodes if any.
-    pub fn add_comment(&mut self, cx: &mut Context<Self>) {
-        let Some(canvas) = self.active_canvas().cloned() else {
-            return;
-        };
-        let canvas_ref = canvas.read(cx);
-        let (pan, zoom) = canvas_ref.view();
-        let vp = canvas_ref.viewport();
-        let at = Vec2::new(vp.x * 0.5 / zoom - pan.x, vp.y * 0.5 / zoom - pan.y);
-        let mut comment = graphy::core::GraphComment::new(
-            "Comment",
-            Position::new(snap(f64::from(at.x)), snap(f64::from(at.y))),
-            (300.0, 200.0),
-        );
-        comment.id = Uuid::new_v4().to_string();
-        comment.color = [0.2, 0.4, 0.8, 0.35];
-        let selected: Vec<String> = canvas_ref
-            .controller()
-            .selection
-            .nodes
-            .iter()
-            .cloned()
-            .collect();
-        let rects: Vec<_> = selected
-            .iter()
-            .filter_map(|id| canvas_ref.scene().node(id))
-            .map(|n| n.rect())
-            .collect();
-        if !rects.is_empty() {
-            const PADDING: f32 = 30.0;
-            let left = rects.iter().map(|r| r.min.x).fold(f32::INFINITY, f32::min) - PADDING;
-            let top = rects.iter().map(|r| r.min.y).fold(f32::INFINITY, f32::min) - PADDING;
-            let right = rects
-                .iter()
-                .map(|r| r.max.x)
-                .fold(f32::NEG_INFINITY, f32::max)
-                + PADDING;
-            let bottom = rects
-                .iter()
-                .map(|r| r.max.y)
-                .fold(f32::NEG_INFINITY, f32::max)
-                + PADDING;
-            comment.position = Position::new(snap(f64::from(left)), snap(f64::from(top)));
-            comment.size = (
-                snap(f64::from(right - left)).max(100.0),
-                snap(f64::from(bottom - top)).max(50.0),
+        let input = decl.direction == helio_core::graph::ports::Direction::Input;
+        let pass = pass.to_string();
+        self.edit("RenderGraph.Edit.Wire", cx, |asset| {
+            model::set_record(
+                asset,
+                &pass,
+                port,
+                input,
+                column.as_ref().map(|(n, t)| (n.as_str(), t.as_str())),
+                previous,
             );
-            comment.contained_node_ids = selected;
-        }
-        let index = canvas_ref.graph().comments.len();
-        let _ = canvas.update(cx, |canvas, cx| {
-            canvas.apply(
-                "Add comment",
-                &[GraphCommand::AddComment { index, comment }],
-                cx,
-            )
+            model::prune_columns(asset);
         });
     }
 
-    fn start_comment_editing(&mut self, index: usize, window: &mut Window, cx: &mut Context<Self>) {
-        let Some(canvas) = self.active_canvas().cloned() else {
+    /// The click on a cell: disconnects a read, or connects the port that
+    /// fits best. Writing only selects the column in the preview.
+    pub(crate) fn click_cell(&mut self, pass: usize, column: usize, cx: &mut Context<Self>) {
+        let view = self.view.clone();
+        let (Some(row), Some(col)) = (view.passes.get(pass), view.columns.get(column)) else {
             return;
         };
-        let Some(text) = canvas
-            .read(cx)
-            .graph()
-            .comments
-            .get(index)
-            .map(|c| c.text.clone())
-        else {
-            return;
-        };
-        self.editing_comment = Some(index);
-        self.comment_input
-            .update(cx, |input, cx| input.set_value(text, window, cx));
-        let handle = self.comment_input.read(cx).focus_handle(cx);
-        window.focus(&handle, cx);
-        cx.notify();
-    }
-
-    fn finish_comment_editing(&mut self, cx: &mut Context<Self>) {
-        let Some(index) = self.editing_comment.take() else {
-            return;
-        };
-        let text = self.comment_input.read(cx).text().to_string();
-        if let Some(canvas) = self.active_canvas().cloned() {
-            let changed = canvas
-                .read(cx)
-                .graph()
-                .comments
-                .get(index)
-                .is_some_and(|c| c.text != text);
-            if changed {
-                let _ = canvas.update(cx, |canvas, cx| {
-                    canvas.apply(
-                        "Edit comment",
-                        &[GraphCommand::EditComment {
-                            index,
-                            text: Some(text),
-                            color: None,
-                            contained_node_ids: None,
-                        }],
-                        cx,
-                    )
-                });
+        let marks = view.marks(pass);
+        let reading = marks.get(&column).is_some_and(|m| m.reads());
+        let inputs = row
+            .ports
+            .iter()
+            .zip(&row.bound)
+            .filter(|(p, _)| p.direction != helio_core::graph::ports::Direction::Output);
+        if reading {
+            let bound = inputs
+                .filter(|(_, b)| b.is_some_and(|b| b.column == column))
+                .map(|(p, _)| p.label)
+                .next();
+            if let Some(port) = bound {
+                self.wire(&row.id, port, None, false, cx);
             }
+            return;
         }
+        if marks.contains_key(&column) {
+            return;
+        }
+        // Prefer an unconnected port of the column's name.
+        let best = inputs
+            .filter(|(p, _)| p.ty.accepts(&col.ty).is_ok())
+            .min_by_key(|(p, b)| (b.is_some(), p.column != col.name))
+            .map(|(p, _)| p.label);
+        match best {
+            Some(port) => {
+                let previous =
+                    !view.writes_before(column, pass) && !view.writers[column].is_empty();
+                let column = (col.name.clone(), col.ty.to_string());
+                self.wire(&row.id, port, Some(column), previous, cx);
+            }
+            None => self.say(true, t!("RenderGraph.Status.CannotConnect").to_string(), cx),
+        }
+    }
+
+    pub(crate) fn select(&mut self, id: String, cx: &mut Context<Self>) {
+        self.selected = vec![id];
         cx.notify();
     }
 
-    // ── Checking, saving, preview ──────────────────────────────────────────
-
-    /// What stops the document from building, one line each; and the asset that
-    /// was checked. The asset is a projection for Helio, built from the document.
-    fn check(&self, cx: &App) -> (Vec<String>, helio_graph_asset::GraphAsset) {
-        let registry = model::registry();
-        self.with_doc(cx, |doc| {
-            let asset = doc.buildable_asset(registry);
-            let mut problems = model::problems(&asset, registry);
-            // Without the probe the stage nodes have no resource pins; say why.
-            if let Some(reason) =
-                engine_backend::subsystems::render::helio_renderer::pipelines::graph_pin_probe_error()
-            {
-                problems.insert(0, t!("RenderGraph.Error.NoPins", reason = reason).to_string());
+    /// Ctrl adds or removes, shift takes the range from the last selected.
+    pub(crate) fn select_with(&mut self, id: &str, modifiers: Modifiers, cx: &mut Context<Self>) {
+        if modifiers.secondary() {
+            match self.selected.iter().position(|s| s == id) {
+                Some(at) => {
+                    self.selected.remove(at);
+                }
+                None => self.selected.push(id.to_string()),
             }
-            (problems, asset)
-        })
-    }
-
-    /// The toolbar's Compile: check the graph and, if it is sound, run it in the preview.
-    pub fn validate(&mut self, cx: &mut Context<Self>) {
-        let (problems, asset) = self.check(cx);
-        let warnings = model::warnings(&asset, model::registry());
-        self.status = Some(if problems.is_empty() {
-            Status {
-                is_error: false,
-                text: if warnings.is_empty() {
-                    t!("RenderGraph.Status.Valid").to_string()
-                } else {
-                    t!(
-                        "RenderGraph.Status.ValidWithWarnings",
-                        count = warnings.len(),
-                        warnings = warnings.join("; ")
-                    )
-                    .to_string()
-                },
+        } else if modifiers.shift {
+            let from = self
+                .selected
+                .last()
+                .and_then(|last| self.view.pass_index(last));
+            let to = self.view.pass_index(id);
+            if let (Some(from), Some(to)) = (from, to) {
+                self.selected = (from.min(to)..=from.max(to))
+                    .map(|p| self.view.passes[p].id.clone())
+                    .collect();
             }
         } else {
-            Status {
-                is_error: true,
-                text: format!("✗ {}", problems.join("; ")),
-            }
-        });
-        if problems.is_empty() {
-            self.apply_to_preview(asset, cx);
+            self.selected = vec![id.to_string()];
         }
         cx.notify();
     }
 
-    fn apply_to_preview(&mut self, asset: helio_graph_asset::GraphAsset, cx: &mut Context<Self>) {
-        if let Some(preview) = &self.preview {
-            preview.update(cx, |preview, cx| preview.apply_asset(asset, cx));
+    /// Selects a pass and scrolls to it, opening its group.
+    pub(crate) fn reveal(&mut self, pass: usize, cx: &mut Context<Self>) {
+        let Some(row) = self.view.passes.get(pass) else {
+            return;
+        };
+        let id = row.id.clone();
+        let group = row.group.map(|g| self.view.groups[g].id.clone());
+        if group.is_some_and(|g| self.folded.remove(&g)) || self.filter != Filter::All {
+            self.filter = Filter::All;
+            self.relayout(cx);
+        }
+        if let Some(&at) = self.layout.pass_rows.get(&pass) {
+            self.scroll.show_row(&self.layout.rows[at]);
+        }
+        self.select(id, cx);
+    }
+
+    pub(crate) fn reveal_column(&mut self, column: usize, cx: &mut Context<Self>) {
+        self.scroll.show_column(column);
+        cx.notify();
+    }
+
+    pub(crate) fn toggle_group(&mut self, group: &str, cx: &mut Context<Self>) {
+        if !self.folded.remove(group) {
+            self.folded.insert(group.to_string());
+        }
+        self.relayout(cx);
+    }
+
+    pub(crate) fn toggle_all_groups(&mut self, cx: &mut Context<Self>) {
+        if self.folded.is_empty() {
+            self.folded = self.view.groups.iter().map(|g| g.id.clone()).collect();
+        } else {
+            self.folded.clear();
+        }
+        self.relayout(cx);
+    }
+
+    pub(crate) fn set_filter(&mut self, filter: Filter, cx: &mut Context<Self>) {
+        self.filter = filter;
+        self.scroll.to_top();
+        self.relayout(cx);
+    }
+
+    // ── Inline text ─────────────────────────────────────────────────────────
+
+    pub(crate) fn begin_editing(
+        &mut self,
+        editing: Editing,
+        text: &str,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let text = text.to_string();
+        self.editing = Some(editing);
+        self.field.update(cx, |field, cx| {
+            field.set_value_silent(text, window, cx);
+            field.focus_handle(cx).focus(window, cx);
+        });
+        cx.notify();
+    }
+
+    pub(crate) fn commit_editing(&mut self, cx: &mut Context<Self>) {
+        let Some(editing) = self.editing.take() else {
+            return;
+        };
+        let text = self.field.read(cx).value().to_string();
+        match editing {
+            Editing::Group(group) => {
+                if !text.trim().is_empty() {
+                    self.edit("RenderGraph.Edit.RenameGroup", cx, |asset| {
+                        model::rename_group(asset, &group, text.trim())
+                    });
+                }
+            }
+            Editing::Note(note) => {
+                let text = (!text.trim().is_empty()).then(|| text.clone());
+                self.edit("RenderGraph.Edit.Note", cx, |asset| {
+                    model::set_note(asset, &note, text.as_deref())
+                });
+            }
+            Editing::Param { pass, key } => {
+                let value = self.parse_param(&pass, &key, &text);
+                match value {
+                    Some(value) => {
+                        self.edit("RenderGraph.Edit.Param", cx, |asset| {
+                            model::set_param(asset, &pass, &key, Some(value))
+                        });
+                    }
+                    None => self.say(true, t!("RenderGraph.Status.BadValue").to_string(), cx),
+                }
+            }
+            Editing::Column { pass, port } => {
+                let ty = self.view.pass_index(&pass).and_then(|i| {
+                    let row = &self.view.passes[i];
+                    row.ports.iter().find(|p| p.label == port).map(|p| p.ty.ty)
+                });
+                if let Some(ty) = ty {
+                    if !text.trim().is_empty() {
+                        let column = (text.trim().to_string(), ty.to_string());
+                        self.wire(&pass, port, Some(column), false, cx);
+                    }
+                }
+            }
+        }
+        cx.notify();
+    }
+
+    fn parse_param(&self, pass: &str, key: &str, text: &str) -> Option<Value> {
+        use helio_graph_asset::ParamType;
+        let index = self.view.pass_index(pass)?;
+        let descriptor = self.view.passes[index].descriptor.as_ref()?;
+        let param = descriptor.params.iter().find(|p| p.key == key)?;
+        match &param.ty {
+            ParamType::Text => Some(Value::from(text)),
+            ParamType::Int { min, max } => {
+                let v: i64 = text.trim().parse().ok()?;
+                Some(Value::from(v.clamp(*min, *max)))
+            }
+            ParamType::Float { min, max } => {
+                let v: f64 = text.trim().parse().ok().filter(|v: &f64| v.is_finite())?;
+                Some(Value::from(v.clamp(*min, *max)))
+            }
+            ParamType::Bool => text.trim().parse::<bool>().ok().map(Value::from),
+            ParamType::Choice(options) => {
+                options.iter().any(|o| o == text).then(|| Value::from(text))
+            }
         }
     }
 
-    /// Writes the document to its file. The preview follows what is saved. A
-    /// read-only file (a plugin's) is not written: it saves a copy into the
-    /// project instead ([`Self::save_copy`]).
-    pub fn save(&mut self, cx: &mut Context<Self>) {
-        if self.read_only.is_some() {
+    // ── Saving and compiling ────────────────────────────────────────────────
+
+    pub(crate) fn say(&mut self, is_error: bool, text: String, cx: &mut Context<Self>) {
+        self.status = Some(Status { is_error, text });
+        cx.notify();
+    }
+
+    /// Checks the graph and, when it is sound, runs it in the preview.
+    pub(crate) fn compile(&mut self, cx: &mut Context<Self>) {
+        let errors: Vec<&str> = self
+            .view
+            .problems
+            .iter()
+            .filter(|p| p.error)
+            .map(|p| p.text.as_str())
+            .collect();
+        if !errors.is_empty() {
+            let text = errors.join("; ");
+            self.compiled = Compiled::Failed;
+            self.say(true, text, cx);
+            return;
+        }
+        let left_out = self.view.passes.iter().filter(|p| !p.state.runs()).count();
+        self.compiled = Compiled::Ok { left_out };
+        self.apply_to_preview(cx);
+        cx.notify();
+    }
+
+    fn apply_to_preview(&mut self, cx: &mut Context<Self>) {
+        let (asset, registry) = (self.asset.clone(), self.registry.clone());
+        if let Some(preview) = &self.preview {
+            preview.update(cx, |preview, cx| preview.apply_asset(asset, &registry, cx));
+        }
+    }
+
+    pub(crate) fn save(&mut self, cx: &mut Context<Self>) {
+        if !self.is_ready() {
+            return;
+        }
+        if self.read_only() {
             self.save_copy(cx);
             return;
         }
-        if let Some(error) = &self.load_error {
-            self.status = Some(Status {
-                is_error: true,
-                text: t!("RenderGraph.Error.SaveBlocked", error = error).to_string(),
-            });
-            cx.notify();
-            return;
-        }
-        if self.tabs.is_empty() {
-            return;
-        }
-        let registry = model::registry();
-        let (text, asset) = self.with_doc(cx, |doc| {
-            (
-                document::encode(doc, registry),
-                doc.buildable_asset(registry),
-            )
-        });
-        let written = (|| {
-            if let Some(parent) = self.file.parent() {
-                engine_fs::virtual_fs::create_dir_all(parent).map_err(|error| {
-                    t!(
-                        "RenderGraph.Error.CreateDirectory",
-                        error = error.to_string()
-                    )
-                    .to_string()
-                })?;
-            }
-            engine_fs::virtual_fs::write_file_atomically(&self.file, text.as_bytes()).map_err(
-                |error| {
-                    t!(
-                        "RenderGraph.Error.Write",
-                        path = self.file.display().to_string(),
-                        error = error.to_string()
-                    )
-                    .to_string()
-                },
-            )
-        })();
-        match written {
+        match document::write(&self.file, &self.asset) {
             Ok(()) => {
-                self.options_dirty = false;
-                for tab in &self.tabs {
-                    plugin_editor_api::undo::lock(&tab.history).mark_saved();
-                }
-                self.status = Some(Status {
-                    is_error: false,
-                    text: t!("RenderGraph.Status.Saved").to_string(),
-                });
-                self.apply_to_preview(asset, cx);
+                self.mark_saved();
+                self.say(false, t!("RenderGraph.Status.Saved").to_string(), cx);
+                self.compile(cx);
             }
             Err(error) => {
                 tracing::error!("Render graph save failed: {error}");
-                self.status = Some(Status {
-                    is_error: true,
-                    text: error,
-                });
+                self.say(true, error, cx);
             }
         }
-        cx.notify();
     }
-}
 
-impl RenderGraphEditor {
-    /// Writes the document into the open project as a graph of its own
-    /// ([`document::save_copy_to_project`]) and goes on editing the copy, as
-    /// a "Save As" does: from here on Save writes the project's file. Pick it
-    /// in World Settings to run it.
-    pub fn save_copy(&mut self, cx: &mut Context<Self>) {
-        if self.tabs.is_empty() {
+    fn mark_saved(&mut self) {
+        self.saved = self.asset.clone();
+        plugin_editor_api::undo::lock(&self.history).mark_saved();
+    }
+
+    /// Writes the graph into the project and goes on editing that file.
+    pub(crate) fn save_copy(&mut self, cx: &mut Context<Self>) {
+        if !self.is_ready() {
             return;
         }
-        let registry = model::registry();
-        let asset = self.with_doc(cx, |doc| doc.to_asset(registry));
-        match document::save_copy_to_project(&self.file, asset) {
+        let mut asset = self.asset.clone();
+        match document::save_copy_to_project(&self.file, &mut asset) {
             Ok(path) => {
-                self.options_dirty = false;
-                for tab in &self.tabs {
-                    plugin_editor_api::undo::lock(&tab.history).mark_saved();
-                }
                 let shown = engine_state::get_project_path()
                     .and_then(|root| {
                         path.strip_prefix(root)
@@ -1138,53 +881,112 @@ impl RenderGraphEditor {
                     .unwrap_or_else(|| path.display().to_string());
                 self.file = path;
                 self.read_only = None;
-                self.status = Some(Status {
-                    is_error: false,
-                    text: t!("RenderGraph.Status.SavedCopy", path = shown).to_string(),
-                });
+                self.asset = asset;
+                self.mark_saved();
+                self.adopt_history();
+                self.say(
+                    false,
+                    t!("RenderGraph.Status.SavedCopy", path = shown).to_string(),
+                    cx,
+                );
             }
             Err(error) => {
                 tracing::error!("Render graph copy failed: {error}");
-                self.status = Some(Status {
-                    is_error: true,
-                    text: error,
-                });
+                self.say(true, error, cx);
             }
         }
-        cx.notify();
     }
-}
 
-/// Reads and decodes the file at `file`.
-fn load(file: &std::path::Path) -> Result<RenderDocument, String> {
-    let bytes = engine_fs::virtual_fs::read_file(file)
-        .map_err(|error| t!("RenderGraph.Error.Read", error = error.to_string()).to_string())?;
-    let text = String::from_utf8(bytes)
-        .map_err(|error| t!("RenderGraph.Error.NotUtf8", error = error.to_string()).to_string())?;
-    document::decode(&text, model::registry())
-}
+    /// Takes back every change made to a read-only graph.
+    pub(crate) fn discard_changes(&mut self, cx: &mut Context<Self>) {
+        self.asset = self.saved.clone();
+        self.history = Arc::new(Mutex::new(History::with_capacity(UNDO_LIMIT)));
+        self.adopt_history();
+        self.compiled = Compiled::Pending;
+        self.refresh(cx);
+    }
 
-/// What each comment contains, by comment index, from the laid-out geometry.
-fn contained_nodes(canvas: &GraphCanvas) -> Vec<Vec<String>> {
-    let scene = canvas.scene();
-    canvas
-        .graph()
-        .comments
-        .iter()
-        .zip(&scene.comments)
-        .map(|(_, placed)| {
-            scene
-                .nodes
-                .iter()
-                .filter(|n| {
-                    let r = n.rect();
-                    r.min.x >= placed.rect.min.x
-                        && r.min.y >= placed.rect.min.y
-                        && r.max.x <= placed.rect.max.x
-                        && r.max.y <= placed.rect.max.y
-                })
-                .map(|n| n.id.clone())
-                .collect()
-        })
-        .collect()
+    /// Reads the preview's GPU times, at most twice a second.
+    fn poll_timings(&mut self, cx: &mut Context<Self>) {
+        if self.polled.elapsed() < TIMING_INTERVAL {
+            return;
+        }
+        self.polled = Instant::now();
+        let measured = self
+            .preview
+            .as_ref()
+            .and_then(|preview| preview.read(cx).gpu_timings());
+        let Some((total, passes)) = measured else {
+            return;
+        };
+        let mut by_name: HashMap<&'static str, f32> = HashMap::new();
+        for (name, ms) in passes {
+            *by_name.entry(name).or_default() += ms;
+        }
+        self.timings = Timings {
+            total: Some(total),
+            by_name,
+        };
+        if self.filter == Filter::Costliest {
+            self.relayout(cx);
+        } else {
+            cx.notify();
+        }
+    }
+
+    pub(crate) fn pass_ms(&self, pass: usize) -> Option<f32> {
+        self.timings
+            .by_name
+            .get(seam::timing_name(&self.view.passes[pass].kind))
+            .copied()
+    }
+
+    // ── Keys ────────────────────────────────────────────────────────────────
+
+    pub(crate) fn key_down(
+        &mut self,
+        event: &KeyDownEvent,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let key = event.keystroke.key.as_str();
+        if key == "escape" {
+            self.menu = None;
+            self.overlay = None;
+            self.editing = None;
+            self.focus_handle.focus(window, cx);
+            cx.notify();
+            return;
+        }
+        if event.keystroke.modifiers.secondary() && key == "s" {
+            self.save(cx);
+            cx.stop_propagation();
+            return;
+        }
+        // The rest belong to the table: a text field has its own keys.
+        if !self.focus_handle.is_focused(window) {
+            return;
+        }
+        match key {
+            "/" => {
+                let search = self.search.clone();
+                search.update(cx, |input, cx| input.focus_handle(cx).focus(window, cx));
+                cx.stop_propagation();
+            }
+            "delete" | "backspace" => self.remove_selected(cx),
+            "up" | "down" => {
+                let count = self.view.passes.len();
+                let at = self.selected.last().and_then(|id| self.view.pass_index(id));
+                let next = match (at, key) {
+                    (Some(at), "up") => at.saturating_sub(1),
+                    (Some(at), _) => (at + 1).min(count.saturating_sub(1)),
+                    (None, _) => 0,
+                };
+                if next < count {
+                    self.reveal(next, cx);
+                }
+            }
+            _ => {}
+        }
+    }
 }

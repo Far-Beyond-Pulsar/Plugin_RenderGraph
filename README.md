@@ -9,14 +9,14 @@ project turns it on or off in its `Pulsar.toml` (`[plugins]`).
 
 ## What it does
 
-Nodes are render stages and resources; pins are textures, depth, buffers and
-host inputs. The document is a `.rendergraph` asset that Helio's
-`helio_graph_asset` compiles into a render graph. A project's `.rendergraph`
-assets are offered as render pipelines in the level editor's World Settings.
+A `.rendergraph` is shown as a table: passes in run order, grouped, against the buffers they are
+wired to. Clicking a cell wires or unwires a pass; passes, groups, comments, order and values are
+edited with undo, saved to the file, compiled and previewed. A project's `.rendergraph` assets
+are offered as render pipelines in the level editor's World Settings. The design is
+`mockups/render_graph_editor_v2.html` in Pulsar-Native.
 
-It runs on the shared Graphy canvas and shares no code with the Blueprint
-editor. The pipelines the engine ships are not here: they are assets of
-[Plugin_DefaultPipelines](https://github.com/Far-Beyond-Pulsar/Plugin_DefaultPipelines).
+It shares no code with the Blueprint editor. The pipelines the engine ships are not here: they
+are assets of [Plugin_DefaultPipelines](https://github.com/Far-Beyond-Pulsar/Plugin_DefaultPipelines).
 
 It is an editor tool (`editor_only`): a game never links it. It is built into
 the editor and has no library of its own yet.
@@ -25,12 +25,20 @@ the editor and has no library of its own yet.
 
 | Path | What |
 |---|---|
-| `src/document.rs` | The `.rendergraph` boundary: the canvas document to and from the asset |
-| `src/model.rs`, `src/profile.rs` | The node catalogue, Helio's pins, and the profile the canvas runs on |
-| `src/editor.rs`, `src/view.rs` | The editor and its chrome |
-| `src/sections_panel.rs`, `src/buffers_panel.rs` | The Sections and Buffers panels |
+| `src/model.rs` | Order, groups, the resolved table and the edits, over `GraphAsset` |
+| `src/layout.rs`, `src/table.rs` | Precomputed geometry and the virtualized table |
+| `src/editor.rs`, `src/panels.rs`, `src/dialogs.rs` | State, chrome, dialogs |
+| `src/document.rs` | Load, migrate, save, copy |
+| `src/seam.rs` | Helio APIs still being converted to typed bindings |
 | `src/preview.rs` | The pipeline preview |
 | `examples_assets/` | Small teaching graphs, shown read-only in the editor |
+
+## Known gaps
+
+- Depends on Helio work not built yet (see `src/seam.rs`): format 2 fields on `GraphAsset`,
+  v1 migration, and an explicit "disconnected" binding.
+- GPU times are matched to nodes by pass name; run states are computed from the wiring, not from
+  the running frame.
 
 ## Building and testing
 

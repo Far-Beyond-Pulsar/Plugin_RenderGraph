@@ -9,7 +9,7 @@ plugin's folder, made from every installed plugin's passes. The graphs here
 are deliberately small and each shows one idea. They pass the graph
 validation (nothing that stops a graph from building); they are flow-only
 chains, the form that needs no probed pins, so they open at once in the editor.
-Each carries a `name`, a `description` and comment boxes on the canvas.
+Each carries a `name`, a `description` and comments.
 
 | File | Teaches |
 |---|---|

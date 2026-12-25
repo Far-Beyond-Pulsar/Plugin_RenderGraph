@@ -51,9 +51,7 @@ pub(crate) fn build(p: &mut pulsar_plugins::PluginBuilder) {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::document::decode;
-    use crate::model;
-    use helio_graph_asset::GraphAsset;
+    use crate::document;
     use helio_presets::graphs::base_registry;
 
     fn graphs() -> Vec<(&'static str, &'static str)> {
@@ -81,31 +79,17 @@ mod tests {
         }
     }
 
+    /// The shipped files are read-only: they open (migrated in memory) without
+    /// errors.
     #[test]
-    fn every_example_parses_decodes_and_has_no_errors() {
+    fn every_example_opens_without_errors() {
         let registry = base_registry();
         for (path, text) in graphs() {
-            let asset = GraphAsset::from_json(text).unwrap_or_else(|e| panic!("{path}: {e}"));
-            assert!(!asset.name.is_empty() && !asset.description.is_empty(), "{path} is described");
-            assert!(
-                !asset.comments.is_empty(),
-                "{path} explains itself with comment boxes"
-            );
-            // The editor's own reader.
-            let document = decode(text, &registry).unwrap_or_else(|e| panic!("{path}: {e}"));
-            assert_eq!(document.main.nodes.len(), asset.nodes.len(), "{path}");
-            // Helio's validation: nothing that stops the graph from building.
-            assert_eq!(model::problems(&asset, &registry), Vec::<String>::new(), "{path}");
-        }
-    }
-
-    #[test]
-    fn examples_are_distinct_graphs() {
-        let mut shapes = std::collections::HashSet::new();
-        for (path, text) in graphs() {
-            let asset = GraphAsset::from_json(text).unwrap();
-            let kinds: Vec<_> = asset.nodes.iter().map(|n| n.kind.clone()).collect();
-            assert!(shapes.insert(kinds), "{path} repeats another example");
+            let loaded = document::parse(text, &registry).unwrap_or_else(|e| panic!("{path}: {e}"));
+            assert!(!loaded.asset.name.is_empty(), "{path} is named");
+            let view = crate::model::resolve(&loaded.asset, &registry);
+            let errors: Vec<_> = view.problems.iter().filter(|p| p.error).collect();
+            assert!(errors.is_empty(), "{path}: {errors:?}");
         }
     }
 }

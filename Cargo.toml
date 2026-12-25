@@ -3,7 +3,7 @@ name = "render_bps_plugin"
 license = "MPL-2.0"
 version = "0.1.0"
 edition = "2021"
-description = "Visual editor for Helio render graphs, built on the Graphy canvas"
+description = "Table editor for Helio render graphs"
 
 [lib]
 # Linked into the editor, which links the shared libraries: a cdylib cannot.
@@ -12,8 +12,7 @@ name = "render_bps_plugin"
 
 # Built into the editor (feature `builtin`, on in pulsar_engine) it registers at link
 # time like the Blueprint editor; without it, it exports the plugin DLL symbols.
-# It is its own editor over the shared Graphy canvas and shares nothing with the
-# Blueprint editor.
+# It shares nothing with the Blueprint editor.
 
 [features]
 # Statically linked into the editor: registers through plugin_manager at link time.
@@ -37,21 +36,19 @@ ui = { workspace = true }
 ui_common = { workspace = true }
 editor_task_queue = { workspace = true }
 
-# The shared graph canvas: document model, layout, drawing, input and the
-# profile API this plugin implements.
-graphy = { workspace = true }
-graphy-render = { path = "../../../crates/third-party/graphy/crates/graphy-render" }
-graphy-gpui = { path = "../../../crates/third-party/graphy/crates/graphy-gpui", features = ["gpui"] }
-
 # The render graph asset model, its node registry and compiler.
 helio-graph-asset = { workspace = true }
-helio-presets = { workspace = true }
+# Port types and the binding checks the table shows.
+helio-core = { workspace = true }
 
+serde = { workspace = true }
 serde_json = { workspace = true }
 rust-i18n = { workspace = true }
 log = { workspace = true }
 tracing = { workspace = true }
-uuid = { workspace = true }
+
+[dev-dependencies]
+helio-presets = { workspace = true }
 
 [lints]
 workspace = true

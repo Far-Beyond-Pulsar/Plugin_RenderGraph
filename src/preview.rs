@@ -1,5 +1,5 @@
 //! A live preview of the render graph being edited: a full Helio renderer, in a
-//! panel above the Properties panel, drawing a small built-in test scene
+//! panel of the editor's right dock, drawing a small built-in test scene
 //! through the graph's pipeline.
 //!
 //! It is an engine render runtime (`engine_backend::services::render_runtimes`)
@@ -31,8 +31,6 @@ use gpui::*;
 use ui::dock::{Panel, PanelEvent};
 use ui::ActiveTheme as _;
 use ui_common::in_task::InTask as _;
-
-use crate::model;
 
 /// The preview scene, in the level file format: a ground plane, three shapes,
 /// a sun and a point light.
@@ -163,8 +161,13 @@ impl PipelinePreview {
 
     /// Runs the graph through the preview renderer, if it is sound. `asset` is the
     /// buildable projection of the editor's document.
-    pub fn apply_asset(&mut self, asset: helio_graph_asset::GraphAsset, cx: &mut Context<Self>) {
-        if let Some(blocked) = blocked(&asset, model::registry()) {
+    pub fn apply_asset(
+        &mut self,
+        asset: helio_graph_asset::GraphAsset,
+        registry: &helio_graph_asset::NodeRegistry,
+        cx: &mut Context<Self>,
+    ) {
+        if let Some(blocked) = blocked(&asset, registry) {
             self.status = Some((true, blocked));
             cx.notify();
             return;
@@ -178,6 +181,17 @@ impl PipelinePreview {
         self.pipeline_id = Some(id);
         self.status = Some((false, t!("RenderGraph.Preview.Updated").to_string()));
         cx.notify();
+    }
+
+    /// The latest measured GPU milliseconds, in total and by pass name;
+    /// `None` while the renderer is busy or has not measured.
+    pub fn gpu_timings(&self) -> Option<(f32, Vec<(&'static str, f32)>)> {
+        self.engine.try_lock().ok()?.gpu_timings()
+    }
+
+    /// Draws only while the preview is on screen.
+    pub fn set_shown(&self, shown: bool) {
+        self.runtime.set_visible(shown);
     }
 
     fn apply_camera(&self) {
@@ -239,7 +253,12 @@ pub(crate) fn blocked(
     asset: &helio_graph_asset::GraphAsset,
     registry: &helio_graph_asset::NodeRegistry,
 ) -> Option<String> {
-    let problems = model::problems(asset, registry);
+    let problems: Vec<String> = helio_graph_asset::validate(asset, registry)
+        .diagnostics
+        .iter()
+        .filter(|d| d.severity == helio_graph_asset::Severity::Error)
+        .map(ToString::to_string)
+        .collect();
     (!problems.is_empty()).then(|| problems.join("; "))
 }
 
