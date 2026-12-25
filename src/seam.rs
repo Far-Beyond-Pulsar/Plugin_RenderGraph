@@ -62,7 +62,9 @@ pub fn new_node(id: String, kind: &str) -> NodeInstance {
 }
 
 pub fn flow_port(name: &str) -> SectionPort {
-    SectionPort { name: name.to_string() }
+    SectionPort {
+        name: name.to_string(),
+    }
 }
 
 /// A format 1 file as format 2, and what the migration wants the user to know.

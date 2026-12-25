@@ -566,7 +566,11 @@ impl RenderGraphEditor {
         let col = self.view.columns.get(column)?;
         let text = match self.layout.mark_at(column, row) {
             Some(Mark::FirstWrite) => {
-                t!("RenderGraph.Cell.WritesFirst", pass = title, column = col.name)
+                t!(
+                    "RenderGraph.Cell.WritesFirst",
+                    pass = title,
+                    column = col.name
+                )
             }
             Some(Mark::Write) => t!("RenderGraph.Cell.Writes", pass = title, column = col.name),
             Some(Mark::Read) => t!("RenderGraph.Cell.Reads", pass = title, column = col.name),
