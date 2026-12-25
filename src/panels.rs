@@ -5,7 +5,7 @@ use std::rc::Rc;
 
 use gpui::prelude::FluentBuilder as _;
 use gpui::*;
-use helio_core::graph::ports::{ColumnType, Direction, Tag};
+use helio_core::graph::ports::{ColumnType, Direction};
 use helio_graph_asset::ParamType;
 use rust_i18n::t;
 use serde_json::Value;
@@ -15,9 +15,9 @@ use ui::{
     h_flex, v_flex, ActiveTheme as _, Disableable as _, IconName, Selectable as _, Sizable as _,
 };
 
-use crate::editor::{Compiled, Editing, LeftTab, Load, Menu, Overlay, RenderGraphEditor};
+use crate::editor::{Compiled, Editing, Load, Menu, Overlay, RenderGraphEditor};
 use crate::model::{Place, State};
-use crate::table::{column_colour, kind_label};
+use crate::table::column_colour;
 
 const LINE: f32 = 28.0;
 
@@ -45,30 +45,32 @@ enum Prop {
         modified: bool,
         step: Option<f64>,
     },
-    Port {
+    /// A port's name, type and colour.
+    PortName {
+        label: String,
+        kind: String,
+        colour: Option<usize>,
+    },
+    /// What an input is wired to; a click lists the choices.
+    Picker {
+        port: &'static str,
+        value: String,
+    },
+    /// One choice of an open picker.
+    Option {
         port: &'static str,
         label: String,
+        column: Option<(String, String)>,
+        previous: bool,
+        current: bool,
+    },
+    /// What an output writes, and who reads it.
+    Output {
+        port: &'static str,
         value: String,
-        connected: bool,
-        input: bool,
+        column: Option<usize>,
     },
     Actions,
-}
-
-/// One line of the left dock.
-enum Left {
-    Heading(String),
-    Column(usize),
-    Param { pass: usize, label: String },
-}
-
-fn section(ty: &ColumnType) -> usize {
-    match ty {
-        ColumnType::Texture(t) if t.tag == Some(Tag::Depth) => 1,
-        ColumnType::Texture(_) => 0,
-        ColumnType::Buffer(_) => 2,
-        ColumnType::Value { .. } => 3,
-    }
 }
 
 impl RenderGraphEditor {
@@ -186,7 +188,54 @@ impl RenderGraphEditor {
                     .w(px(280.0))
                     .child(TextInput::new(&self.search).small()),
             )
+            .child(
+                div()
+                    .w(px(180.0))
+                    .child(TextInput::new(&self.buffer_search).small()),
+            )
+            .children(self.only_column().map(|c| {
+                let name = self.view.columns[c].name.clone();
+                Button::new("toolbar-only")
+                    .small()
+                    .selected(true)
+                    .label(t!("RenderGraph.Buffers.Showing", buffer = name).to_string())
+                    .icon(IconName::Close)
+                    .on_click(cx.listener(|this, _, _, cx| this.clear_only(cx)))
+            }))
             .child(div().flex_1())
+            .child(
+                Button::new("toolbar-order")
+                    .ghost()
+                    .small()
+                    .label(t!("RenderGraph.View.ByFirstWrite").to_string())
+                    .selected(self.by_first_write)
+                    .on_click(cx.listener(|this, _, _, cx| {
+                        this.by_first_write = !this.by_first_write;
+                        this.relayout(cx);
+                    })),
+            )
+            .child(
+                Button::new("toolbar-bands")
+                    .ghost()
+                    .small()
+                    .label(t!("RenderGraph.View.Bands").to_string())
+                    .selected(self.bands)
+                    .on_click(cx.listener(|this, _, _, cx| {
+                        this.bands = !this.bands;
+                        this.relayout(cx);
+                    })),
+            )
+            .child(
+                Button::new("toolbar-internal")
+                    .ghost()
+                    .small()
+                    .label(t!("RenderGraph.View.HideInternal").to_string())
+                    .selected(self.hide_internal)
+                    .on_click(cx.listener(|this, _, _, cx| {
+                        this.hide_internal = !this.hide_internal;
+                        this.relayout(cx);
+                    })),
+            )
             .child(
                 Button::new("toolbar-compile")
                     .small()
@@ -211,17 +260,6 @@ impl RenderGraphEditor {
                     .disabled(!self.can_redo())
                     .tooltip(t!("RenderGraph.Menu.Redo").to_string())
                     .on_click(cx.listener(|this, _, _, cx| this.redo(cx))),
-            )
-            .child(
-                Button::new("toolbar-left")
-                    .ghost()
-                    .small()
-                    .icon(IconName::PanelLeft)
-                    .selected(self.show_left)
-                    .on_click(cx.listener(|this, _, _, cx| {
-                        this.show_left = !this.show_left;
-                        cx.notify();
-                    })),
             )
             .child(
                 Button::new("toolbar-right")
@@ -318,6 +356,15 @@ impl RenderGraphEditor {
                 .to_string(),
             )
             .child(t!("RenderGraph.Legend").to_string())
+            .child(match self.layout.hidden {
+                0 => t!("RenderGraph.Status.Columns", count = self.layout.columns.len()),
+                hidden => t!(
+                    "RenderGraph.Status.ColumnsHidden",
+                    count = self.layout.columns.len(),
+                    hidden = hidden
+                ),
+            }
+            .to_string())
             .child(
                 div()
                     .flex_1()
@@ -327,165 +374,6 @@ impl RenderGraphEditor {
                     .child(status),
             )
             .child(saved)
-    }
-
-    // ── Left dock ───────────────────────────────────────────────────────────
-
-    fn left_rows(&self, cx: &App) -> Vec<Left> {
-        let mut rows = Vec::new();
-        match self.left_tab {
-            LeftTab::Buffers => {
-                let query = self.buffer_search.read(cx).value().to_lowercase();
-                let headings = [
-                    "RenderGraph.Buffers.Textures",
-                    "RenderGraph.Buffers.Depth",
-                    "RenderGraph.Buffers.Buffers",
-                    "RenderGraph.Buffers.Values",
-                ];
-                for (which, key) in headings.iter().enumerate() {
-                    let members: Vec<usize> = self
-                        .view
-                        .columns
-                        .iter()
-                        .enumerate()
-                        .filter(|(_, c)| {
-                            section(&c.ty) == which && c.name.to_lowercase().contains(&query)
-                        })
-                        .map(|(i, _)| i)
-                        .collect();
-                    if !members.is_empty() {
-                        rows.push(Left::Heading(t!(*key).to_string()));
-                        rows.extend(members.into_iter().map(Left::Column));
-                    }
-                }
-            }
-            LeftTab::Parameters => {
-                for (p, pass) in self.view.passes.iter().enumerate() {
-                    let Some(descriptor) = &pass.descriptor else {
-                        continue;
-                    };
-                    for param in descriptor.params.iter().filter(|p| p.key != "enabled") {
-                        let value = pass.params.get(&param.key).unwrap_or(&param.default);
-                        rows.push(Left::Param {
-                            pass: p,
-                            label: format!("{} · {} = {}", pass.title, param.label, shown(value)),
-                        });
-                    }
-                }
-            }
-        }
-        rows
-    }
-
-    fn left_dock(&mut self, width: f32, cx: &mut Context<Self>) -> impl IntoElement {
-        let tab = |id: &'static str,
-                   label: String,
-                   which: LeftTab,
-                   this: &Self,
-                   cx: &mut Context<Self>| {
-            Button::new(id)
-                .ghost()
-                .xsmall()
-                .label(label)
-                .selected(this.left_tab == which)
-                .on_click(cx.listener(move |this, _, _, cx| {
-                    this.left_tab = which;
-                    cx.notify();
-                }))
-        };
-        let parameters = tab(
-            "tab-parameters",
-            t!("RenderGraph.Tab.Parameters").to_string(),
-            LeftTab::Parameters,
-            self,
-            cx,
-        );
-        let buffers = tab(
-            "tab-buffers",
-            t!("RenderGraph.Tab.Buffers").to_string(),
-            LeftTab::Buffers,
-            self,
-            cx,
-        );
-        let rows = Rc::new(self.left_rows(cx));
-        let count = rows.len();
-        let list = uniform_list(
-            "render-graph-left",
-            count,
-            cx.processor(move |this, range: std::ops::Range<usize>, _, cx| {
-                range
-                    .map(|i| this.left_row(i, &rows[i], cx))
-                    .collect::<Vec<_>>()
-            }),
-        )
-        .flex_1()
-        .min_h_0();
-        v_flex()
-            .w(px(width))
-            .flex_shrink_0()
-            .h_full()
-            .border_r_1()
-            .border_color(cx.theme().border)
-            .child(
-                h_flex()
-                    .px_1()
-                    .h(px(30.0))
-                    .gap_1()
-                    .child(parameters)
-                    .child(buffers),
-            )
-            .when(self.left_tab == LeftTab::Buffers, |d| {
-                d.child(
-                    div()
-                        .px_2()
-                        .pb_1()
-                        .child(TextInput::new(&self.buffer_search).xsmall()),
-                )
-            })
-            .child(list)
-    }
-
-    fn left_row(&self, index: usize, row: &Left, cx: &mut Context<Self>) -> Stateful<Div> {
-        let base = h_flex()
-            .id(("left-row", index))
-            .h(px(LINE))
-            .w_full()
-            .px_2()
-            .gap_2()
-            .text_xs();
-        match row {
-            Left::Heading(text) => base
-                .text_color(cx.theme().muted_foreground)
-                .child(text.clone()),
-            Left::Column(c) => {
-                let c = *c;
-                let column = &self.view.columns[c];
-                base.cursor_pointer()
-                    .hover(|s| s.bg(cx.theme().secondary))
-                    .child(div().size(px(8.0)).rounded(px(2.0)).bg(column_colour(c)))
-                    .child(
-                        div()
-                            .flex_1()
-                            .min_w_0()
-                            .truncate()
-                            .child(column.name.clone()),
-                    )
-                    .child(div().text_color(cx.theme().muted_foreground).child(format!(
-                        "{}  {}w {}r",
-                        kind_label(&column.ty),
-                        self.view.writers[c].len(),
-                        self.view.readers[c].len()
-                    )))
-                    .on_click(cx.listener(move |this, _, _, cx| this.reveal_column(c, cx)))
-            }
-            Left::Param { pass, label } => {
-                let pass = *pass;
-                base.cursor_pointer()
-                    .hover(|s| s.bg(cx.theme().secondary))
-                    .child(div().truncate().child(label.clone()))
-                    .on_click(cx.listener(move |this, _, _, cx| this.reveal(pass, cx)))
-            }
-        }
     }
 
     // ── Right dock ──────────────────────────────────────────────────────────
@@ -523,6 +411,32 @@ impl RenderGraphEditor {
                     None => rows.push(Prop::Muted(problem.text.clone())),
                 }
             }
+        }
+        // Values changed from their defaults, anywhere in the graph.
+        let changed: Vec<Prop> = self
+            .view
+            .passes
+            .iter()
+            .enumerate()
+            .flat_map(|(p, pass)| {
+                let params = pass.descriptor.iter().flat_map(|d| d.params.iter());
+                params
+                    .filter(|param| param.key != "enabled")
+                    .filter_map(move |param| {
+                        let value = pass.params.get(&param.key)?;
+                        Some(Prop::Go {
+                            label: format!("{} · {}", pass.title, param.label),
+                            value: shown(value),
+                            pass: p,
+                        })
+                    })
+            })
+            .collect();
+        if !changed.is_empty() {
+            rows.push(Prop::Heading(
+                t!("RenderGraph.Overview.Changed").to_string(),
+            ));
+            rows.extend(changed);
         }
         let mut costs: Vec<(usize, f32)> = (0..self.view.passes.len())
             .filter_map(|p| Some((p, self.pass_ms(p)?)))
@@ -608,46 +522,108 @@ impl RenderGraphEditor {
                 if (port.direction != Direction::Output) != input {
                     continue;
                 }
-                let value = match bound {
-                    None if port.optional => t!("RenderGraph.Port.None").to_string(),
-                    None => t!("RenderGraph.Port.Unconnected").to_string(),
-                    Some(bound) => {
-                        let column = &self.view.columns[bound.column];
-                        let from = if input {
-                            self.view.writers[bound.column]
-                                .iter()
-                                .copied()
-                                .filter(|&w| w < index)
-                                .last()
-                                .map(|w| {
-                                    t!("RenderGraph.Port.From", pass = self.view.passes[w].title)
-                                        .to_string()
-                                })
-                        } else if column.is_screen() {
-                            Some(t!("RenderGraph.Port.Screen").to_string())
-                        } else {
-                            let readers = self.view.readers[bound.column].len();
-                            Some(t!("RenderGraph.Port.ReadBy", count = readers).to_string())
-                        };
-                        let previous = if bound.previous {
-                            format!(" · {}", t!("RenderGraph.Port.Previous"))
-                        } else {
-                            String::new()
-                        };
-                        format!("{}{previous} {}", column.name, from.unwrap_or_default())
-                    }
-                };
-                rows.push(Prop::Port {
-                    port: port.label,
+                let column = bound.map(|b| &self.view.columns[b.column]);
+                rows.push(Prop::PortName {
                     label: port.label.to_string(),
-                    value,
-                    connected: bound.is_some(),
-                    input,
+                    kind: column.map_or_else(
+                        || kind_of(&port.ty.ty),
+                        |column| kind_of(&column.ty),
+                    ),
+                    colour: column.map(|column| column.band),
                 });
+                if input {
+                    let value = match bound {
+                        None if port.optional => t!("RenderGraph.Port.None").to_string(),
+                        None => t!("RenderGraph.Port.Unconnected").to_string(),
+                        Some(bound) => self.source_label(index, bound.column, bound.previous),
+                    };
+                    rows.push(Prop::Picker {
+                        port: port.label,
+                        value,
+                    });
+                    if self.picking.as_ref() == Some(&(pass.id.clone(), port.label)) {
+                        rows.extend(self.input_options(index, port, *bound));
+                    }
+                } else {
+                    let value = match bound {
+                        None => t!("RenderGraph.Port.Unconnected").to_string(),
+                        Some(bound) if self.view.columns[bound.column].is_screen() => {
+                            t!("RenderGraph.Port.Screen").to_string()
+                        }
+                        Some(bound) => {
+                            let readers = self.view.readers[bound.column]
+                                .iter()
+                                .filter(|&&r| r != index)
+                                .count();
+                            format!(
+                                "{} · {}",
+                                self.view.columns[bound.column].name,
+                                t!("RenderGraph.Port.ReadBy", count = readers)
+                            )
+                        }
+                    };
+                    rows.push(Prop::Output {
+                        port: port.label,
+                        value,
+                        column: bound.map(|b| b.column),
+                    });
+                }
             }
         }
         rows.push(Prop::Actions);
         rows
+    }
+
+    /// "column — from the pass that wrote it last before `pass`".
+    fn source_label(&self, pass: usize, column: usize, previous: bool) -> String {
+        let name = &self.view.columns[column].name;
+        let writer = self.view.writers[column]
+            .iter()
+            .copied()
+            .filter(|&w| w < pass)
+            .last();
+        let from = match writer {
+            _ if previous => t!("RenderGraph.Port.Previous").to_string(),
+            Some(w) => t!("RenderGraph.Port.From", pass = self.view.passes[w].title).to_string(),
+            None => t!("RenderGraph.Port.Host").to_string(),
+        };
+        format!("{name} — {from}")
+    }
+
+    /// Every type-compatible column an earlier pass (or the host) provides,
+    /// last frame's where only a later pass writes it, and "Not connected".
+    fn input_options(
+        &self,
+        pass: usize,
+        port: &helio_core::graph::ports::PortDecl,
+        bound: Option<crate::model::Bound>,
+    ) -> Vec<Prop> {
+        let mut options = Vec::new();
+        for (c, column) in self.view.columns.iter().enumerate() {
+            if port.ty.accepts(&column.ty).is_err() {
+                continue;
+            }
+            let earlier = self.view.writes_before(c, pass);
+            let previous = !earlier && !self.view.writers[c].is_empty();
+            if !earlier && !previous {
+                continue;
+            }
+            options.push(Prop::Option {
+                port: port.label,
+                label: self.source_label(pass, c, previous),
+                column: Some((column.name.clone(), column.ty.to_string())),
+                previous,
+                current: bound.is_some_and(|b| b.column == c),
+            });
+        }
+        options.push(Prop::Option {
+            port: port.label,
+            label: t!("RenderGraph.Port.Unconnected").to_string(),
+            column: None,
+            previous: false,
+            current: bound.is_none(),
+        });
+        options
     }
 
     fn right_dock(&mut self, width: f32, cx: &mut Context<Self>) -> impl IntoElement {
@@ -710,7 +686,7 @@ impl RenderGraphEditor {
                     .label(t!("RenderGraph.Overview.Title").to_string())
                     .on_click(cx.listener(|this, _, _, cx| {
                         this.selected.clear();
-                        cx.notify();
+                        this.relayout(cx);
                     })),
             ),
             Prop::Title(text) => base
@@ -837,24 +813,89 @@ impl RenderGraphEditor {
                     row
                 }
             }
-            Prop::Port {
+            Prop::PortName {
+                label,
+                kind,
+                colour,
+            } => base
+                .child(
+                    div()
+                        .size(px(8.0))
+                        .flex_shrink_0()
+                        .rounded(px(2.0))
+                        .bg(colour.map_or(cx.theme().muted_foreground, column_colour)),
+                )
+                .child(div().flex_1().min_w_0().truncate().child(label.clone()))
+                .child(
+                    div()
+                        .truncate()
+                        .text_color(cx.theme().muted_foreground)
+                        .child(kind.clone()),
+                ),
+            Prop::Picker { port, value } => {
+                let key = (pass.clone(), *port);
+                let open = self.picking.as_ref() == Some(&key);
+                base.child(
+                    Button::new(("picker", index))
+                        .xsmall()
+                        .w_full()
+                        .selected(open)
+                        .label(value.clone())
+                        .icon(if open {
+                            IconName::ChevronDown
+                        } else {
+                            IconName::ChevronRight
+                        })
+                        .on_click(cx.listener(move |this, _, _, cx| {
+                            this.picking = (!open).then(|| key.clone());
+                            cx.notify();
+                        })),
+                )
+            }
+            Prop::Option {
                 port,
                 label,
-                value,
-                connected,
-                input,
+                column,
+                previous,
+                current,
             } => {
-                let (port, connected, input) = (*port, *connected, *input);
+                let (port, column, previous) = (*port, column.clone(), *previous);
+                let pass = pass.clone();
+                let tip = label.clone();
+                base.pl(px(24.0))
+                    .cursor_pointer()
+                    .hover(|s| s.bg(cx.theme().secondary))
+                    .when(*current, |d| d.bg(cx.theme().secondary))
+                    .child(div().truncate().child(label.clone()))
+                    .tooltip(move |window, cx| {
+                        ui::tooltip::Tooltip::new(tip.clone()).build(window, cx)
+                    })
+                    .on_click(cx.listener(move |this, _, _, cx| {
+                        this.picking = None;
+                        this.wire(&pass, port, column.clone(), previous, cx);
+                        cx.notify();
+                    }))
+            }
+            Prop::Output {
+                port,
+                value,
+                column,
+            } => {
+                let (port, column) = (*port, *column);
                 let pick = pass.clone();
-                let off = pass.clone();
                 base.child(
                     div()
-                        .w(px(80.0))
-                        .flex_shrink_0()
+                        .id(("output", index))
+                        .flex_1()
+                        .min_w_0()
                         .truncate()
-                        .child(label.clone()),
+                        .child(value.clone())
+                        .when_some(column, |d, column| {
+                            d.cursor_pointer().on_click(
+                                cx.listener(move |this, _, _, cx| this.focus_column(column, cx)),
+                            )
+                        }),
                 )
-                .child(div().flex_1().min_w_0().truncate().child(value.clone()))
                 .child(
                     Button::new(("pick", index))
                         .ghost()
@@ -868,18 +909,6 @@ impl RenderGraphEditor {
                             cx.notify();
                         })),
                 )
-                .when(input && connected, |d| {
-                    d.child(
-                        Button::new(("disconnect", index))
-                            .ghost()
-                            .xsmall()
-                            .icon(IconName::Close)
-                            .tooltip(t!("RenderGraph.Port.Disconnect").to_string())
-                            .on_click(cx.listener(move |this, _, _, cx| {
-                                this.wire(&off, port, None, false, cx)
-                            })),
-                    )
-                })
             }
             Prop::Actions => base
                 .child(
@@ -966,6 +995,11 @@ impl RenderGraphEditor {
     }
 }
 
+/// What a port's type holds, in a word.
+fn kind_of(ty: &ColumnType) -> String {
+    crate::table::kind_label(ty)
+}
+
 fn shown(value: &Value) -> String {
     match value {
         Value::String(text) => text.clone(),
@@ -992,16 +1026,9 @@ impl Render for RenderGraphEditor {
                 .into_any_element(),
             Load::Ready => {
                 let narrow = f32::from(window.viewport_size().width) < 1350.0;
-                let (left, right) = if narrow {
-                    (200.0, 320.0)
-                } else {
-                    (236.0, 356.0)
-                };
+                let right = if narrow { 320.0 } else { 356.0 };
                 let toolbar = self.toolbar(cx).into_any_element();
                 let banner = self.banner(cx).map(IntoElement::into_any_element);
-                let left = self
-                    .show_left
-                    .then(|| self.left_dock(left, cx).into_any_element());
                 let table = self.table(window, cx).into_any_element();
                 let right = self
                     .show_right
@@ -1018,7 +1045,6 @@ impl Render for RenderGraphEditor {
                             .flex_1()
                             .min_h_0()
                             .items_start()
-                            .children(left)
                             .child(div().flex_1().min_w_0().h_full().child(table))
                             .children(right),
                     )

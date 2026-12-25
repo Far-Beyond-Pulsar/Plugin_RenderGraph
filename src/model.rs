@@ -311,6 +311,10 @@ impl Mark {
 #[derive(Clone, Debug)]
 pub struct Column {
     pub name: String,
+    /// The name without its family's prefix.
+    pub short: String,
+    /// Which of [`Resolved::bands`] it belongs to.
+    pub band: usize,
     pub ty: ColumnType,
     pub source: Source,
 }
@@ -395,8 +399,10 @@ pub struct Resolved {
     pub items: Vec<Item>,
     pub passes: Vec<Pass>,
     pub groups: Vec<Group>,
-    /// In order of first use.
+    /// In order of first write, each family together ([`arrange`]).
     pub columns: Vec<Column>,
+    /// The family of each band; `None` for a column that stands alone.
+    pub bands: Vec<Option<String>>,
     /// Passes that write each column, ascending.
     pub writers: Vec<Vec<usize>>,
     /// Passes that read each column, ascending.
@@ -522,9 +528,11 @@ pub fn resolve(asset: &GraphAsset, registry: &NodeRegistry) -> Resolved {
             }
         }
     }
-    let columns: Vec<Column> = order
+    let mut columns: Vec<Column> = order
         .iter()
         .map(|&c| Column {
+            short: table.columns[c].name.clone(),
+            band: 0,
             name: table.columns[c].name.clone(),
             ty: table.columns[c].ty,
             source: table.columns[c].source,
@@ -662,11 +670,14 @@ pub fn resolve(asset: &GraphAsset, registry: &NodeRegistry) -> Resolved {
         }
     }
 
+    let bands = arrange_columns(&mut columns, &mut writers, &mut readers, &mut passes);
+
     Resolved {
         items,
         passes,
         groups,
         columns,
+        bands,
         writers,
         readers,
         problems,
@@ -1097,4 +1108,128 @@ pub fn order_is_legal(resolved: &Resolved, items: &[Item]) -> bool {
                 .any(|&w| w != n && at(w) < at(n))
         })
     })
+}
+
+// ── Columns: order and families ─────────────────────────────────────────────
+
+/// What a name starts with up to its first separator: the family it could be
+/// part of.
+fn prefix(name: &str) -> &str {
+    name.split(['_', '.']).next().unwrap_or(name)
+}
+
+/// The columns' order and families, from their names and first writers alone.
+pub struct Arranged {
+    /// `order[new]` is the old index.
+    pub order: Vec<usize>,
+    /// The family of each band, in the order the bands appear.
+    pub bands: Vec<Option<String>>,
+    /// The band of each column, by new index.
+    pub band: Vec<usize>,
+    /// Each column's name without its family's prefix, by new index.
+    pub short: Vec<String>,
+}
+
+/// Orders columns by the pass that first writes them (ones no pass writes come
+/// first; ties keep the order given), then brings each family together at the
+/// place of its first member. A family is a prefix shared by two or more
+/// names; any other column stands alone in its own band.
+pub fn arrange(names: &[&str], first_write: &[Option<usize>]) -> Arranged {
+    let mut order: Vec<usize> = (0..names.len()).collect();
+    order.sort_by_key(|&c| first_write[c].map_or(0, |w| w + 1));
+    let mut members: HashMap<&str, usize> = HashMap::new();
+    for name in names {
+        *members.entry(prefix(name)).or_default() += 1;
+    }
+    let family = |c: usize| Some(prefix(names[c])).filter(|p| !p.is_empty() && members[p] > 1);
+    let mut first: HashMap<&str, usize> = HashMap::new();
+    for (at, &c) in order.iter().enumerate() {
+        if let Some(family) = family(c) {
+            first.entry(family).or_insert(at);
+        }
+    }
+    let place: Vec<usize> = order
+        .iter()
+        .enumerate()
+        .map(|(at, &c)| family(c).map_or(at, |f| first[f]))
+        .collect();
+    let mut positions: Vec<usize> = (0..order.len()).collect();
+    positions.sort_by_key(|&at| place[at]);
+    let order: Vec<usize> = positions.iter().map(|&at| order[at]).collect();
+
+    let mut bands: Vec<Option<String>> = Vec::new();
+    let mut band = Vec::with_capacity(order.len());
+    let mut short = Vec::with_capacity(order.len());
+    let mut last: Option<&str> = None;
+    for &c in &order {
+        let family = family(c);
+        if family.is_none() || family != last {
+            bands.push(family.map(str::to_string));
+        }
+        last = family;
+        band.push(bands.len() - 1);
+        let rest = family
+            .and_then(|f| names[c].strip_prefix(f))
+            .map(|rest| rest.trim_start_matches(['_', '.']))
+            .filter(|rest| !rest.is_empty());
+        short.push(rest.unwrap_or(names[c]).to_string());
+    }
+    Arranged {
+        order,
+        bands,
+        band,
+        short,
+    }
+}
+
+/// Puts the resolved columns in [`arrange`]'s order, moving every index that
+/// names one; returns the bands.
+fn arrange_columns(
+    columns: &mut Vec<Column>,
+    writers: &mut Vec<Vec<usize>>,
+    readers: &mut Vec<Vec<usize>>,
+    passes: &mut [Pass],
+) -> Vec<Option<String>> {
+    let names: Vec<&str> = columns.iter().map(|c| c.name.as_str()).collect();
+    let first_write: Vec<Option<usize>> = writers.iter().map(|w| w.first().copied()).collect();
+    let arranged = arrange(&names, &first_write);
+    let mut new_of = vec![0; columns.len()];
+    for (new, &old) in arranged.order.iter().enumerate() {
+        new_of[old] = new;
+    }
+    *columns = arranged
+        .order
+        .iter()
+        .enumerate()
+        .map(|(new, &old)| Column {
+            short: arranged.short[new].clone(),
+            band: arranged.band[new],
+            ..columns[old].clone()
+        })
+        .collect();
+    *writers = arranged.order.iter().map(|&c| writers[c].clone()).collect();
+    *readers = arranged.order.iter().map(|&c| readers[c].clone()).collect();
+    for pass in passes {
+        for bound in pass.bound.iter_mut().flatten() {
+            bound.column = new_of[bound.column];
+        }
+    }
+    arranged.bands
+}
+
+/// Whether a column is internal to a folded group: only passes of one folded
+/// group use it, and no selected pass does.
+pub fn internal_to_folded(
+    users: &[usize],
+    group_of: impl Fn(usize) -> Option<usize>,
+    folded: impl Fn(usize) -> bool,
+    selected: &HashSet<usize>,
+) -> bool {
+    let Some(group) = users.first().and_then(|&p| group_of(p)) else {
+        return false;
+    };
+    folded(group)
+        && users
+            .iter()
+            .all(|&p| group_of(p) == Some(group) && !selected.contains(&p))
 }
