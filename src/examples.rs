@@ -30,7 +30,7 @@ pub(crate) static EXAMPLES: &[EmbeddedFile] = &[
     example!("README.md"),
     example!("Minimal.rendergraph"),
     example!("LeanForward.rendergraph"),
-    example!("NoPostProcess.rendergraph"),
+    example!("NoAntiAliasing.rendergraph"),
     example!("DebugOverlays.rendergraph"),
     example!("Resources.rendergraph"),
 ];

@@ -1,7 +1,7 @@
 {
   "format_version": 1,
-  "name": "NoPostProcess",
-  "description": "A deferred-model pipeline with FXAA and no post-processing stage: it skips tone mapping and the colour chain, which is useful to look at raw scene-linear output. Shows how removing a stage is just deleting its node and wiring its neighbours together.",
+  "name": "NoAntiAliasing",
+  "description": "A deferred-model pipeline with post-processing and no anti-aliasing stage, which is useful to look at unfiltered edges. Shows how removing a stage is just deleting its node and wiring its neighbours together.",
   "nodes": [
     {
       "id": "start",
@@ -52,8 +52,8 @@
       ]
     },
     {
-      "id": "fxaa",
-      "kind": "helio.pass.fxaa",
+      "id": "post_process",
+      "kind": "helio.pass.post_process",
       "params": {},
       "position": [
         1500.0,
@@ -117,13 +117,13 @@
         "pin": "out"
       },
       "to": {
-        "node": "fxaa",
+        "node": "post_process",
         "pin": "in"
       }
     },
     {
       "from": {
-        "node": "fxaa",
+        "node": "post_process",
         "pin": "out"
       },
       "to": {
@@ -156,7 +156,7 @@
     },
     {
       "id": "note2",
-      "text": "post_process is simply absent. Its input would come from FXAA; here FXAA flows straight into Output.",
+      "text": "FXAA is simply absent: the G-buffer clear flows straight into post-processing, the stage that writes the frame.",
       "position": [
         1180.0,
         -80.0
@@ -172,7 +172,7 @@
         0.25
       ],
       "nodes": [
-        "fxaa",
+        "post_process",
         "output"
       ]
     }
