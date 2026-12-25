@@ -15,7 +15,7 @@ Each carries a `name`, a `description` and comments.
 |---|---|
 | `Minimal.rendergraph` | The empty pipeline: On Frame Start flows into Output. What a new graph is |
 | `LeanForward.rendergraph` | A small forward pipeline stage by stage: frame setup (the lighting model), background, depth pyramid, geometry, FXAA, post-processing |
-| `NoPostProcess.rendergraph` | A deferred-model graph with a stage removed: delete the node, wire its neighbours together |
+| `NoAntiAliasing.rendergraph` | A deferred-model graph with a stage removed: delete the node, wire its neighbours together |
 | `DebugOverlays.rendergraph` | Display passes (buffer view, performance overlay, debug draw) that run after the final image |
 | `Resources.rendergraph` | Resource nodes: transient colour and depth textures, a persistent texture, their `name`, `format` and `size` parameters |
 

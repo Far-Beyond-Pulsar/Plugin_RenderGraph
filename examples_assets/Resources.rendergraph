@@ -13,11 +13,32 @@
       ]
     },
     {
+      "id": "frame",
+      "kind": "helio.frame.setup",
+      "params": {
+        "model": "forward",
+        "reactive_mask": false
+      },
+      "position": [
+        300.0,
+        120.0
+      ]
+    },
+    {
       "id": "background",
       "kind": "helio.pass.background",
       "params": {},
       "position": [
-        300.0,
+        600.0,
+        120.0
+      ]
+    },
+    {
+      "id": "post_process",
+      "kind": "helio.pass.post_process",
+      "params": {},
+      "position": [
+        900.0,
         120.0
       ]
     },
@@ -26,7 +47,7 @@
       "kind": "core.output",
       "params": {},
       "position": [
-        600.0,
+        1200.0,
         120.0
       ]
     },
@@ -74,6 +95,16 @@
         "pin": "out"
       },
       "to": {
+        "node": "frame",
+        "pin": "in"
+      }
+    },
+    {
+      "from": {
+        "node": "frame",
+        "pin": "out"
+      },
+      "to": {
         "node": "background",
         "pin": "in"
       }
@@ -81,6 +112,16 @@
     {
       "from": {
         "node": "background",
+        "pin": "out"
+      },
+      "to": {
+        "node": "post_process",
+        "pin": "in"
+      }
+    },
+    {
+      "from": {
+        "node": "post_process",
         "pin": "out"
       },
       "to": {
