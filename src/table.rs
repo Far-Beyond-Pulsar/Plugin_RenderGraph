@@ -36,6 +36,13 @@ pub(crate) fn column_colour(band: usize) -> Hsla {
     rgb(PALETTE[band % PALETTE.len()]).into()
 }
 
+/// Where a column's line runs and its marks sit, from the column's centre: the
+/// line beside the marks, never over them, tied to each by a stub, curving
+/// into the first and last.
+const LINE_X: f32 = 8.0;
+const MARK_X: f32 = -9.0;
+const RADIUS: f32 = 7.0;
+
 /// The size of a header's name.
 const HEADER_TEXT: f32 = 11.5;
 
@@ -277,17 +284,76 @@ fn paint_cells(bounds: Bounds<Pixels>, paint: &Paint, window: &mut Window) {
             base.opacity(0.6)
         };
         let centre = (column_left(column) + column_w(column) / 2.0).round();
+        let (line, mark) = (centre + LINE_X, centre + MARK_X);
         let middle = |row: usize| (row_top(row) + layout.rows[row].h / 2.0).round();
-        // The line runs only between the first and last use in the rows shown.
+        let tie = |window: &mut Window, row: usize, to: f32| {
+            window.paint_quad(fill(rect(mark, middle(row) - 1.0, to - mark, 2.0), colour));
+        };
         if first != last {
-            let from = middle(first).max(top);
-            let to = middle(last).min(top + height);
+            let from = (middle(first) + RADIUS - 1.0).max(top);
+            let to = (middle(last) - RADIUS + 1.0).min(top + height);
             if to > from {
-                window.paint_quad(fill(rect(centre - 1.0, from, 2.0, to - from), colour));
+                window.paint_quad(fill(rect(line - 1.0, from, 2.0, to - from), colour));
             }
+            let elbow = |window: &mut Window, row: usize, down: bool| {
+                if !rows.contains(&row) {
+                    return;
+                }
+                let y = if down {
+                    middle(row) - 1.0
+                } else {
+                    middle(row) - RADIUS
+                };
+                let zero = px(0.0);
+                let (radii, widths) = if down {
+                    (
+                        Corners {
+                            top_left: zero,
+                            top_right: px(RADIUS),
+                            bottom_right: zero,
+                            bottom_left: zero,
+                        },
+                        Edges {
+                            top: px(2.0),
+                            right: px(2.0),
+                            bottom: zero,
+                            left: zero,
+                        },
+                    )
+                } else {
+                    (
+                        Corners {
+                            top_left: zero,
+                            top_right: zero,
+                            bottom_right: px(RADIUS),
+                            bottom_left: zero,
+                        },
+                        Edges {
+                            top: zero,
+                            right: px(2.0),
+                            bottom: px(2.0),
+                            left: zero,
+                        },
+                    )
+                };
+                window.paint_quad(quad(
+                    rect(line - RADIUS, y, RADIUS + 1.0, RADIUS + 1.0),
+                    radii,
+                    transparent_black(),
+                    widths,
+                    colour,
+                    BorderStyle::Solid,
+                ));
+                tie(window, row, line - RADIUS);
+            };
+            elbow(window, first, true);
+            elbow(window, last, false);
         }
         for &(row, kind) in layout.marks_in(column, &rows) {
-            paint_mark(window, centre, middle(row), kind, colour, c);
+            if first != last && row != first && row != last {
+                tie(window, row, line);
+            }
+            paint_mark(window, mark, middle(row), kind, colour, c);
         }
     }
 }

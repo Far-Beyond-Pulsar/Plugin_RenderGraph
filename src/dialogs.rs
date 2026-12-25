@@ -479,11 +479,15 @@ impl RenderGraphEditor {
             );
         }
         let query = self.buffer_search.read(cx).value().trim().to_lowercase();
-        if !query.is_empty() {
+        if !query.is_empty() && self.buffer_list {
             let hits = self.buffer_hits(&query);
             let list = self.choice_list("render-graph-buffers", hits, 12, cx);
             layers.push(
                 self.popup((width / 2.0 - 240.0).max(8.0), 40.0, 360.0, cx)
+                    .on_mouse_down_out(cx.listener(|this, _, _, cx| {
+                        this.buffer_list = false;
+                        cx.notify();
+                    }))
                     .child(list)
                     .into_any_element(),
             );

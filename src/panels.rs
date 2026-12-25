@@ -12,7 +12,7 @@ use serde_json::Value;
 use ui::button::{Button, ButtonVariants as _};
 use ui::input::TextInput;
 use ui::{
-    h_flex, v_flex, ActiveTheme as _, Disableable as _, IconName, Selectable as _, Sizable as _,
+    h_flex, v_flex, ActiveTheme as _, Disableable as _, Icon, IconName, Selectable as _, Sizable as _,
 };
 
 use crate::editor::{Compiled, Editing, Load, Menu, Overlay, RenderGraphEditor};
@@ -191,6 +191,14 @@ impl RenderGraphEditor {
             .child(
                 div()
                     .w(px(180.0))
+                    // After the list's own "clicked outside", which this is.
+                    .on_mouse_down(
+                        MouseButton::Left,
+                        cx.listener(|this, _, _, cx| {
+                            this.buffer_list = true;
+                            cx.notify();
+                        }),
+                    )
                     .child(TextInput::new(&self.buffer_search).small()),
             )
             .children(self.only_column().map(|c| {
@@ -835,16 +843,28 @@ impl RenderGraphEditor {
             Prop::Picker { port, value } => {
                 let key = (pass.clone(), *port);
                 let open = self.picking.as_ref() == Some(&key);
+                let tip = value.clone();
                 base.child(
-                    Button::new(("picker", index))
-                        .xsmall()
+                    h_flex()
+                        .id(("picker", index))
                         .w_full()
-                        .selected(open)
-                        .label(value.clone())
-                        .icon(if open {
+                        .min_w_0()
+                        .gap_1()
+                        .px_2()
+                        .border_1()
+                        .border_color(cx.theme().border)
+                        .rounded(cx.theme().radius)
+                        .cursor_pointer()
+                        .hover(|s| s.bg(cx.theme().secondary))
+                        .when(open, |d| d.bg(cx.theme().secondary))
+                        .child(div().flex_1().min_w_0().truncate().child(value.clone()))
+                        .child(Icon::new(if open {
                             IconName::ChevronDown
                         } else {
                             IconName::ChevronRight
+                        }))
+                        .tooltip(move |window, cx| {
+                            ui::tooltip::Tooltip::new(tip.clone()).build(window, cx)
                         })
                         .on_click(cx.listener(move |this, _, _, cx| {
                             this.picking = (!open).then(|| key.clone());

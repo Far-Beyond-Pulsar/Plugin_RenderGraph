@@ -155,6 +155,8 @@ pub struct RenderGraphEditor {
     pub(crate) search: Entity<InputState>,
     pub(crate) palette: Entity<InputState>,
     pub(crate) buffer_search: Entity<InputState>,
+    /// Whether what matches it is listed: not after a click elsewhere.
+    pub(crate) buffer_list: bool,
     pub(crate) field: Entity<InputState>,
 
     pub(crate) scroll: TableScroll,
@@ -216,6 +218,15 @@ impl RenderGraphEditor {
         let buffer_search = text_input(window, cx, &t!("RenderGraph.Buffers.Find"));
         let field = text_input(window, cx, "");
         let mut subscriptions = Vec::new();
+        // Typing in "Find a buffer" lists what matches.
+        subscriptions.push(
+            cx.subscribe(&buffer_search, |editor, _, event: &InputEvent, cx| {
+                if matches!(event, InputEvent::Change | InputEvent::Focus) {
+                    editor.buffer_list = true;
+                    cx.notify();
+                }
+            }),
+        );
         // The searches only filter what is drawn.
         for input in [&search, &palette, &buffer_search] {
             subscriptions.push(cx.subscribe(input, |_, _, event: &InputEvent, cx| {
@@ -271,6 +282,7 @@ impl RenderGraphEditor {
             search,
             palette,
             buffer_search,
+            buffer_list: false,
             field,
             scroll: TableScroll::default(),
             scrollbar: ScrollbarState::default(),
