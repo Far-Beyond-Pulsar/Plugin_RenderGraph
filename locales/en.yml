@@ -123,3 +123,5 @@ RenderGraph.Preview.Updated: "Preview updated"
 RenderGraph.Preview.SceneLabel: "preview test scene"
 RenderGraph.Problems.None: "✓ No problems"
 RenderGraph.Problems.Count: "⚠ %{count} problems"
+
+"Render Graph Editor": "Render Graph Editor"

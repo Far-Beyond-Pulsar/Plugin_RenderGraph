@@ -29,7 +29,7 @@ impl BuiltinEditorProvider for RenderBpsBuiltinProvider {
     fn editors(&self) -> Vec<EditorMetadata> {
         vec![EditorMetadata {
             id: EditorId::new(EDITOR),
-            display_name: "Render Graph Editor".into(),
+            display_name: "Render Graph Editor".to_string(),
             supported_file_types: vec![FileTypeId::new(FILE_TYPE)],
         }]
     }
