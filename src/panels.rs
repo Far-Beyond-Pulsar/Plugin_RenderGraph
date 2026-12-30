@@ -591,8 +591,7 @@ impl RenderGraphEditor {
         let writer = self.view.writers[column]
             .iter()
             .copied()
-            .filter(|&w| w < pass)
-            .last();
+            .rfind(|&w| w < pass);
         let from = match writer {
             _ if previous => t!("RenderGraph.Port.Previous").to_string(),
             Some(w) => t!("RenderGraph.Port.From", pass = self.view.passes[w].title).to_string(),

@@ -164,8 +164,8 @@ impl TableLayout {
             }
         };
         let visible = |p: usize| {
-            shown.as_ref().map_or(true, |s| s.contains(&p))
-                && users.as_ref().map_or(true, |s| s.contains(&p))
+            shown.as_ref().is_none_or(|s| s.contains(&p))
+                && users.as_ref().is_none_or(|s| s.contains(&p))
         };
         // A filtered table is expanded and has no footer.
         let whole = filter == Filter::All && users.is_none();
