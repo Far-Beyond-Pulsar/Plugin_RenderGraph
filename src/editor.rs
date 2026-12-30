@@ -745,7 +745,9 @@ impl RenderGraphEditor {
         let filtered_out = self
             .only_column()
             .is_some_and(|c| !self.view.marks(pass).contains_key(&c));
-        if group.is_some_and(|g| self.folded.remove(&g)) || self.filter != Filter::All || filtered_out
+        if group.is_some_and(|g| self.folded.remove(&g))
+            || self.filter != Filter::All
+            || filtered_out
         {
             self.filter = Filter::All;
             if filtered_out {

@@ -12,7 +12,8 @@ use serde_json::Value;
 use ui::button::{Button, ButtonVariants as _};
 use ui::input::TextInput;
 use ui::{
-    h_flex, v_flex, ActiveTheme as _, Disableable as _, Icon, IconName, Selectable as _, Sizable as _,
+    h_flex, v_flex, ActiveTheme as _, Disableable as _, Icon, IconName, Selectable as _,
+    Sizable as _,
 };
 
 use crate::editor::{Compiled, Editing, Load, Menu, Overlay, RenderGraphEditor};
@@ -364,15 +365,20 @@ impl RenderGraphEditor {
                 .to_string(),
             )
             .child(t!("RenderGraph.Legend").to_string())
-            .child(match self.layout.hidden {
-                0 => t!("RenderGraph.Status.Columns", count = self.layout.columns.len()),
-                hidden => t!(
-                    "RenderGraph.Status.ColumnsHidden",
-                    count = self.layout.columns.len(),
-                    hidden = hidden
-                ),
-            }
-            .to_string())
+            .child(
+                match self.layout.hidden {
+                    0 => t!(
+                        "RenderGraph.Status.Columns",
+                        count = self.layout.columns.len()
+                    ),
+                    hidden => t!(
+                        "RenderGraph.Status.ColumnsHidden",
+                        count = self.layout.columns.len(),
+                        hidden = hidden
+                    ),
+                }
+                .to_string(),
+            )
             .child(
                 div()
                     .flex_1()
@@ -533,10 +539,7 @@ impl RenderGraphEditor {
                 let column = bound.map(|b| &self.view.columns[b.column]);
                 rows.push(Prop::PortName {
                     label: port.label.to_string(),
-                    kind: column.map_or_else(
-                        || kind_of(&port.ty.ty),
-                        |column| kind_of(&column.ty),
-                    ),
+                    kind: column.map_or_else(|| kind_of(&port.ty.ty), |column| kind_of(&column.ty)),
                     colour: column.map(|column| column.band),
                 });
                 if input {

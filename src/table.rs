@@ -610,7 +610,10 @@ impl RenderGraphEditor {
             return None;
         };
         let title = &self.view.passes.get(pass)?.title;
-        let col = self.view.columns.get(self.layout.columns.get(column)?.column)?;
+        let col = self
+            .view
+            .columns
+            .get(self.layout.columns.get(column)?.column)?;
         let text = match self.layout.mark_at(column, row) {
             Some(Mark::FirstWrite) => {
                 t!(

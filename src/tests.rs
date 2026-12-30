@@ -119,10 +119,7 @@ fn columns_follow_first_write_with_families_together() {
         ["target", "depth", "shadow_atlas", "sky_table", "sky_view"]
     );
     // One name alone is no family; two sharing a prefix are.
-    assert_eq!(
-        arranged.bands,
-        [None, None, None, Some("sky".to_string())]
-    );
+    assert_eq!(arranged.bands, [None, None, None, Some("sky".to_string())]);
     assert_eq!(arranged.band, [0, 1, 2, 3, 3]);
     assert_eq!(
         arranged.short,
