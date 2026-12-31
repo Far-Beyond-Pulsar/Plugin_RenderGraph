@@ -617,8 +617,7 @@ impl RenderGraphEditor {
                             self.view.writers[bound.column]
                                 .iter()
                                 .copied()
-                                .filter(|&w| w < index)
-                                .last()
+                                .rfind(|&w| w < index)
                                 .map(|w| {
                                     t!("RenderGraph.Port.From", pass = self.view.passes[w].title)
                                         .to_string()

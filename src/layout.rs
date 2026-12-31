@@ -99,7 +99,7 @@ impl TableLayout {
                 )
             }
         };
-        let visible = |p: usize| shown.as_ref().map_or(true, |s| s.contains(&p));
+        let visible = |p: usize| shown.as_ref().is_none_or(|s| s.contains(&p));
 
         let mut layout = TableLayout {
             columns: vec![ColumnCells::default(); view.columns.len()],
