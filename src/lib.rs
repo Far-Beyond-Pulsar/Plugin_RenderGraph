@@ -71,19 +71,11 @@ pub(crate) fn file_type() -> FileTypeDefinition {
 }
 
 /// The Render Graph editor plugin.
+#[derive(Default)]
 pub struct RenderBpsPlugin {
     /// Editors stay alive as long as the plugin; the host holds raw handles.
     editors: std::sync::Mutex<HashMap<usize, Arc<dyn PanelView>>>,
     next_id: std::sync::atomic::AtomicUsize,
-}
-
-impl Default for RenderBpsPlugin {
-    fn default() -> Self {
-        Self {
-            editors: Default::default(),
-            next_id: Default::default(),
-        }
-    }
 }
 
 impl EditorPlugin for RenderBpsPlugin {
@@ -161,7 +153,6 @@ pulsar_plugins::installed!("pulsar-plugin.toml", build);
 
 /// Everything the plugin registers (the editor provider, with the `builtin`
 /// feature).
-#[cfg_attr(not(feature = "builtin"), allow(unused_variables))]
 pub fn build(p: &mut pulsar_plugins::PluginBuilder) {
     // Text registered in English, translated where shown (`locales/`).
     pulsar_plugins::translations!(p);

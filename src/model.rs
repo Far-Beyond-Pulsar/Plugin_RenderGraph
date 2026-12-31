@@ -1051,7 +1051,7 @@ pub fn legal_range(resolved: &Resolved, pass: usize) -> (usize, usize) {
                 .copied();
             let needy = resolved.readers[bound.column].iter().copied().find(|&r| {
                 r > pass
-                    && next_writer.map_or(true, |w| r <= w)
+                    && next_writer.is_none_or(|w| r <= w)
                     && resolved.passes[r]
                         .bound
                         .iter()
