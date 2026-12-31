@@ -49,6 +49,7 @@ tracing = { workspace = true }
 
 [dev-dependencies]
 helio-presets = { workspace = true }
+gpui-ce = { workspace = true, features = ["test-support"] }
 
 [lints]
 workspace = true

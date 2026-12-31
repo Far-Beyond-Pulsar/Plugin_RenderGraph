@@ -1058,3 +1058,75 @@ impl RenderGraphEditor {
         }
     }
 }
+
+#[cfg(test)]
+mod tests {
+    use gpui::{AppContext as _, TestAppContext, VisualTestContext};
+    use helio_presets::graphs::base_registry;
+    use plugin_editor_api::AssetEditor;
+
+    use core::prelude::v1::test;
+
+    use super::*;
+
+    #[gpui::test]
+    fn an_open_graph_is_replaced_as_one_step_and_saved(cx: &mut TestAppContext) {
+        cx.update(ui::init);
+        let folder = std::env::temp_dir().join(format!("render_graph_open_{}", std::process::id()));
+        std::fs::create_dir_all(&folder).unwrap();
+        let path = folder.join("frame.rendergraph");
+        let before = document::new_graph_asset();
+        document::write(&path, &before).unwrap();
+
+        // In no window, and given what reading the file gives it: that would
+        // also start the preview, which needs a GPU. So nothing here lets the
+        // read finish.
+        let opened = path.clone();
+        let cx = cx.add_empty_window();
+        let editor =
+            cx.update(|window, cx| cx.new(|cx| RenderGraphEditor::open(opened, window, cx)));
+        editor.update(cx, |editor, cx| {
+            editor.registry = Arc::new(base_registry());
+            editor.asset = before.clone();
+            editor.saved = before.clone();
+            editor.load = Load::Ready;
+            editor.refresh(cx);
+        });
+
+        let tools = AssetEditor::of::<RenderGraphEditor>();
+        let look = |cx: &mut VisualTestContext| match cx.update(|_, cx| (tools.look)(&path, cx)) {
+            Some(OpenAssetState::Ready { text, saved, .. }) => (text, saved),
+            other => panic!("{other:?}"),
+        };
+        let first = document::to_text(&before);
+        assert_eq!(look(cx), (first.clone(), true));
+
+        // Another pass, and what only the file shows: the order of the nodes.
+        let kinds = base_registry().list();
+        let kind = kinds
+            .iter()
+            .find(|kind| kind.kind.starts_with("helio.pass."));
+        let mut after = before.clone();
+        model::add_pass(&mut after, &kind.unwrap().kind, &Place::End);
+        after.nodes.reverse();
+        let after = document::parse(&document::to_text(&after), &base_registry());
+        let next = document::to_text(&after.unwrap().asset);
+        cx.update(|_, cx| (tools.replace)(&path, &next, cx))
+            .unwrap();
+        assert_eq!(look(cx), (next.clone(), true));
+        assert_eq!(std::fs::read_to_string(&path).unwrap(), next);
+
+        editor.update(cx, |editor, cx| editor.undo(cx));
+        assert_eq!(look(cx), (first, false));
+        assert!(
+            !editor.read_with(cx, |editor, _| editor.can_undo()),
+            "one step"
+        );
+        editor.update(cx, |editor, cx| editor.redo(cx));
+        assert_eq!(look(cx), (next, true));
+        // Gone before the test's end lets the read finish.
+        drop(editor);
+        cx.update(|_, _| {});
+        std::fs::remove_dir_all(&folder).ok();
+    }
+}
