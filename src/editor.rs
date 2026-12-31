@@ -6,7 +6,7 @@
 //! table and its layout once; drawing and scrolling only read them.
 
 use std::collections::{HashMap, HashSet};
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::rc::Rc;
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
@@ -14,7 +14,10 @@ use std::time::{Duration, Instant};
 use engine_backend::subsystems::render::helio_renderer::pipelines;
 use gpui::*;
 use helio_graph_asset::{GraphAsset, NodeRegistry};
-use plugin_editor_api::{DocumentId, History, SharedHistory, UndoEntry, UndoService};
+use plugin_editor_api::{
+    track_asset, DocumentId, EditsAsset, History, OpenAssetState, SharedHistory, UndoEntry,
+    UndoService,
+};
 use rust_i18n::t;
 use serde_json::Value;
 use ui::dock::{Panel, PanelEvent};
@@ -35,12 +38,36 @@ const UNDO_LIMIT: usize = 100;
 /// How often the GPU times shown in the table are read.
 const TIMING_INTERVAL: Duration = Duration::from_millis(500);
 
-/// One undoable edit: the document before and after, as keyed JSON.
+/// One undoable edit: the document before and after.
 pub struct Command {
     /// A key of the plugin's locale file.
     pub label: &'static str,
-    pub before: Value,
-    pub after: Value,
+    pub before: GraphAsset,
+    pub after: GraphAsset,
+}
+
+impl Command {
+    /// Takes the edit back in `asset`, or makes it again when not `undo`. What
+    /// someone else has changed since stays theirs.
+    pub(crate) fn step(&self, asset: &mut GraphAsset, undo: bool) {
+        let (from, to) = if undo {
+            (&self.after, &self.before)
+        } else {
+            (&self.before, &self.after)
+        };
+        if asset == from {
+            // Whole, with what the keyed JSON leaves out, as the nodes' order.
+            asset.clone_from(to);
+            return;
+        }
+        let mut model = sharing::to_model(asset);
+        sharing::take_back(&mut model, &sharing::to_model(from), &sharing::to_model(to));
+        let ties_are_ours = asset.zip_ties == from.zip_ties;
+        *asset = sharing::from_model(&model, asset);
+        if ties_are_ours {
+            asset.zip_ties.clone_from(&to.zip_ties);
+        }
+    }
 }
 
 impl UndoEntry for Command {
@@ -149,6 +176,8 @@ pub struct RenderGraphEditor {
     pub(crate) draft: Vec<Item>,
     pub(crate) compiled: Compiled,
     pub(crate) status: Option<Status>,
+    /// Why the last save failed, until the next one.
+    save_error: Option<String>,
     pub(crate) timings: Timings,
     polled: Instant,
 
@@ -160,6 +189,41 @@ pub struct RenderGraphEditor {
     pub(crate) scroll: TableScroll,
     pub(crate) scrollbar: ScrollbarState,
     _subscriptions: Vec<Subscription>,
+}
+
+/// How the asset tools read and replace an open graph.
+impl EditsAsset for RenderGraphEditor {
+    fn asset_path(&self) -> Option<&Path> {
+        Some(&self.file)
+    }
+
+    fn asset_state(&self, _cx: &App) -> OpenAssetState {
+        match &self.load {
+            Load::Loading => OpenAssetState::Reading,
+            Load::Failed(why) => OpenAssetState::Unreadable(why.clone()),
+            Load::Ready => OpenAssetState::Ready {
+                text: document::to_text(&self.asset),
+                saved: !self.is_dirty(),
+                save_failed: self.save_error.clone(),
+            },
+        }
+    }
+
+    fn replace_asset(&mut self, text: &str, cx: &mut Context<Self>) -> Result<(), String> {
+        if !self.is_ready() {
+            return Err("its editor has not read it".to_owned());
+        }
+        if let Some(mount) = &self.read_only {
+            return Err(t!("RenderGraph.Status.ReadOnly", mount = mount).to_string());
+        }
+        let asset = document::parse(text, &self.registry)?.asset;
+        // What a dialog or a field was about may be gone.
+        self.overlay = None;
+        self.editing = None;
+        self.take_asset("RenderGraph.Edit.Replace", asset, cx);
+        self.save(cx);
+        Ok(())
+    }
 }
 
 impl EventEmitter<PanelEvent> for RenderGraphEditor {}
@@ -262,6 +326,7 @@ impl RenderGraphEditor {
             draft: Vec::new(),
             compiled: Compiled::Pending,
             status,
+            save_error: None,
             timings: Timings::default(),
             polled: Instant::now(),
             search,
@@ -272,6 +337,7 @@ impl RenderGraphEditor {
             scrollbar: ScrollbarState::default(),
             _subscriptions: subscriptions,
         };
+        track_asset(cx);
         editor.read_file(window, cx);
         editor
     }
@@ -412,18 +478,25 @@ impl RenderGraphEditor {
         if unchanged == after {
             return Some(result);
         }
-        let before = sharing::to_model(&self.asset);
-        plugin_editor_api::undo::lock(&self.history).push(Command {
-            label,
-            before,
-            after,
-        });
-        plugin_editor_api::undo::lock(&self.history).seal();
-        self.asset = asset;
+        self.take_asset(label, asset, cx);
+        Some(result)
+    }
+
+    /// Holds `asset` instead, as one undo step when it says anything else.
+    fn take_asset(&mut self, label: &'static str, asset: GraphAsset, cx: &mut Context<Self>) {
+        let before = std::mem::replace(&mut self.asset, asset);
+        if before != self.asset {
+            let mut history = plugin_editor_api::undo::lock(&self.history);
+            history.push(Command {
+                label,
+                before,
+                after: self.asset.clone(),
+            });
+            history.seal();
+        }
         self.compiled = Compiled::Pending;
         self.status = None;
         self.refresh(cx);
-        Some(result)
     }
 
     pub(crate) fn undo(&mut self, cx: &mut Context<Self>) {
@@ -438,14 +511,7 @@ impl RenderGraphEditor {
         let history = self.history.clone();
         let asset = &mut self.asset;
         let apply = |command: &mut Command| {
-            let (from, to) = if undo {
-                (&command.after, &command.before)
-            } else {
-                (&command.before, &command.after)
-            };
-            let mut model = sharing::to_model(asset);
-            sharing::take_back(&mut model, from, to);
-            *asset = sharing::from_model(&model, asset);
+            command.step(asset, undo);
             true
         };
         let mut history = plugin_editor_api::undo::lock(&history);
@@ -846,7 +912,9 @@ impl RenderGraphEditor {
             self.save_copy(cx);
             return;
         }
-        match document::write(&self.file, &self.asset) {
+        let written = document::write(&self.file, &self.asset);
+        self.save_error = written.as_ref().err().cloned();
+        match written {
             Ok(()) => {
                 self.mark_saved();
                 self.say(false, t!("RenderGraph.Status.Saved").to_string(), cx);

@@ -128,7 +128,12 @@ pub(crate) fn from_model(model: &Value, current: &GraphAsset) -> GraphAsset {
             outputs: v.get("outputs").and_then(read).unwrap_or_default(),
             nodes: Vec::new(),
             connections: Vec::new(),
-            zip_ties: Vec::new(),
+            zip_ties: current
+                .sections
+                .iter()
+                .find(|section| section.id == *id)
+                .map(|section| section.zip_ties.clone())
+                .unwrap_or_default(),
         })
         .collect();
     asset.nodes = Vec::new();

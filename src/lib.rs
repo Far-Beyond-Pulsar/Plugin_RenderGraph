@@ -23,6 +23,9 @@ use ui::dock::PanelView;
 
 rust_i18n::i18n!("locales", fallback = "en");
 
+#[cfg(any(feature = "builtin", test))]
+#[cfg_attr(not(feature = "builtin"), allow(dead_code))]
+mod assistant;
 mod dialogs;
 pub mod document;
 pub mod editor;

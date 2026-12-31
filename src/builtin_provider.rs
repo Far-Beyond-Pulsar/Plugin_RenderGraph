@@ -59,4 +59,6 @@ pub(crate) fn build(p: &mut pulsar_plugins::PluginBuilder) {
         id: "com.pulsar.render-bps",
         create: || Arc::new(RenderBpsBuiltinProvider),
     });
+    // Reading and writing the file type with the asset tools.
+    p.add(crate::assistant::format(p.origin()));
 }

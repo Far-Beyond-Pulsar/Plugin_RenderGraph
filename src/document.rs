@@ -21,7 +21,7 @@ const COPIES_FOLDER: &str = "render_graphs";
 const V1_TRASH: &str = ".pulsar/trash/rendergraph-v1";
 
 /// The format that has column bindings.
-const BOUND_FORMAT: u32 = 2;
+pub(crate) const BOUND_FORMAT: u32 = 2;
 
 pub struct Loaded {
     pub asset: GraphAsset,
@@ -50,7 +50,7 @@ pub fn to_text(asset: &GraphAsset) -> String {
     text
 }
 
-fn format_of(text: &str) -> Result<u32, String> {
+pub(crate) fn format_of(text: &str) -> Result<u32, String> {
     let value: serde_json::Value = serde_json::from_str(text).map_err(|e| e.to_string())?;
     Ok(value
         .get("format_version")
