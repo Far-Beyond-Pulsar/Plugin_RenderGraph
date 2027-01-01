@@ -22,7 +22,7 @@ use ui::input::{InputEvent, InputState};
 use ui::scroll::ScrollbarState;
 
 use crate::document;
-use crate::layout::{Filter, TableLayout};
+use crate::layout::{Filter, Options, TableLayout};
 use crate::model::{self, Item, Place, Resolved};
 use crate::preview::PipelinePreview;
 use crate::seam;
@@ -104,13 +104,6 @@ pub enum Editing {
     },
 }
 
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
-pub enum LeftTab {
-    #[default]
-    Buffers,
-    Parameters,
-}
-
 /// The GPU times last read from the preview renderer.
 #[derive(Clone, Debug, Default)]
 pub struct Timings {
@@ -142,9 +135,16 @@ pub struct RenderGraphEditor {
     pub(crate) folded: HashSet<String>,
     pub(crate) selected: Vec<String>,
     pub(crate) hover: Option<(usize, usize)>,
-    pub(crate) show_left: bool,
     pub(crate) show_right: bool,
-    pub(crate) left_tab: LeftTab,
+    /// Show only who uses this column, by name and type.
+    only: Option<(String, String)>,
+    pub(crate) hide_internal: bool,
+    pub(crate) by_first_write: bool,
+    pub(crate) bands: bool,
+    /// The layout's column widths are estimates still.
+    pub(crate) unmeasured: bool,
+    /// The input port whose choices are listed in the side panel.
+    pub(crate) picking: Option<(String, &'static str)>,
     pub(crate) menu: Option<Menu>,
     pub(crate) overlay: Option<Overlay>,
     pub(crate) editing: Option<Editing>,
@@ -158,6 +158,8 @@ pub struct RenderGraphEditor {
     pub(crate) search: Entity<InputState>,
     pub(crate) palette: Entity<InputState>,
     pub(crate) buffer_search: Entity<InputState>,
+    /// Whether what matches it is listed: not after a click elsewhere.
+    pub(crate) buffer_list: bool,
     pub(crate) field: Entity<InputState>,
 
     pub(crate) scroll: TableScroll,
@@ -240,9 +242,18 @@ impl RenderGraphEditor {
     pub fn open(file: PathBuf, window: &mut Window, cx: &mut Context<Self>) -> Self {
         let search = text_input(window, cx, &t!("RenderGraph.Search.Placeholder"));
         let palette = text_input(window, cx, &t!("RenderGraph.Palette.Placeholder"));
-        let buffer_search = text_input(window, cx, &t!("RenderGraph.Buffers.Search"));
+        let buffer_search = text_input(window, cx, &t!("RenderGraph.Buffers.Find"));
         let field = text_input(window, cx, "");
         let mut subscriptions = Vec::new();
+        // Typing in "Find a buffer" lists what matches.
+        subscriptions.push(
+            cx.subscribe(&buffer_search, |editor, _, event: &InputEvent, cx| {
+                if matches!(event, InputEvent::Change | InputEvent::Focus) {
+                    editor.buffer_list = true;
+                    cx.notify();
+                }
+            }),
+        );
         // The searches only filter what is drawn.
         for input in [&search, &palette, &buffer_search] {
             subscriptions.push(cx.subscribe(input, |_, _, event: &InputEvent, cx| {
@@ -282,9 +293,13 @@ impl RenderGraphEditor {
             folded: HashSet::new(),
             selected: Vec::new(),
             hover: None,
-            show_left: true,
             show_right: true,
-            left_tab: LeftTab::default(),
+            only: None,
+            hide_internal: true,
+            by_first_write: true,
+            bands: true,
+            unmeasured: false,
+            picking: None,
             menu: None,
             overlay: None,
             editing: None,
@@ -296,6 +311,7 @@ impl RenderGraphEditor {
             search,
             palette,
             buffer_search,
+            buffer_list: false,
             field,
             scroll: TableScroll::default(),
             scrollbar: ScrollbarState::default(),
@@ -405,6 +421,23 @@ impl RenderGraphEditor {
     /// Lays the table out again (the filter or a fold changed).
     pub(crate) fn relayout(&mut self, cx: &mut Context<Self>) {
         let view = self.view.clone();
+        let only = self.only_column();
+        if only.is_none() {
+            self.only = None;
+        }
+        let options = Options {
+            filter: self.filter,
+            folded: self.folded.clone(),
+            only,
+            selected: self
+                .selected
+                .iter()
+                .filter_map(|id| view.pass_index(id))
+                .collect(),
+            hide_internal: self.hide_internal,
+            by_first_write: self.by_first_write,
+            bands: self.bands,
+        };
         let timings = &self.timings;
         let cost = |p: usize| {
             timings
@@ -412,14 +445,41 @@ impl RenderGraphEditor {
                 .get(seam::timing_name(&view.passes[p].kind))
                 .copied()
         };
-        self.layout = Rc::new(TableLayout::build(
-            &self.asset,
-            &view,
-            self.filter,
-            &self.folded,
-            cost,
-        ));
+        self.layout = Rc::new(TableLayout::build(&self.asset, &view, &options, cost));
+        self.unmeasured = true;
+        self.hover = None;
         cx.notify();
+    }
+
+    /// The column the table is filtered to, if the graph still has it.
+    pub(crate) fn only_column(&self) -> Option<usize> {
+        let (name, ty) = self.only.as_ref()?;
+        self.view
+            .columns
+            .iter()
+            .position(|c| c.name == *name && c.ty.to_string() == *ty)
+    }
+
+    /// Shows only the passes using `column`, or all of them again.
+    pub(crate) fn toggle_only(&mut self, column: usize, cx: &mut Context<Self>) {
+        let Some(col) = self.view.columns.get(column) else {
+            return;
+        };
+        let key = (col.name.clone(), col.ty.to_string());
+        self.only = (self.only.as_ref() != Some(&key)).then_some(key);
+        self.scroll.to_top();
+        self.relayout(cx);
+    }
+
+    /// Filters to `column`.
+    pub(crate) fn focus_column(&mut self, column: usize, cx: &mut Context<Self>) {
+        self.only = None;
+        self.toggle_only(column, cx);
+    }
+
+    pub(crate) fn clear_only(&mut self, cx: &mut Context<Self>) {
+        self.only = None;
+        self.relayout(cx);
     }
 
     /// Applies `change` to the document as one undo step, writing the bindings
@@ -676,7 +736,8 @@ impl RenderGraphEditor {
 
     pub(crate) fn select(&mut self, id: String, cx: &mut Context<Self>) {
         self.selected = vec![id];
-        cx.notify();
+        self.picking = None;
+        self.relayout(cx);
     }
 
     /// Ctrl adds or removes, shift takes the range from the last selected.
@@ -702,7 +763,8 @@ impl RenderGraphEditor {
         } else {
             self.selected = vec![id.to_string()];
         }
-        cx.notify();
+        self.picking = None;
+        self.relayout(cx);
     }
 
     /// Selects a pass and scrolls to it, opening its group.
@@ -712,19 +774,23 @@ impl RenderGraphEditor {
         };
         let id = row.id.clone();
         let group = row.group.map(|g| self.view.groups[g].id.clone());
-        if group.is_some_and(|g| self.folded.remove(&g)) || self.filter != Filter::All {
+        let filtered_out = self
+            .only_column()
+            .is_some_and(|c| !self.view.marks(pass).contains_key(&c));
+        if group.is_some_and(|g| self.folded.remove(&g))
+            || self.filter != Filter::All
+            || filtered_out
+        {
             self.filter = Filter::All;
+            if filtered_out {
+                self.only = None;
+            }
             self.relayout(cx);
         }
         if let Some(&at) = self.layout.pass_rows.get(&pass) {
             self.scroll.show_row(&self.layout.rows[at]);
         }
         self.select(id, cx);
-    }
-
-    pub(crate) fn reveal_column(&mut self, column: usize, cx: &mut Context<Self>) {
-        self.scroll.show_column(column);
-        cx.notify();
     }
 
     pub(crate) fn toggle_group(&mut self, group: &str, cx: &mut Context<Self>) {
