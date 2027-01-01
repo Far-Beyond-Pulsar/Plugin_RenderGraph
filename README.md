@@ -1,11 +1,21 @@
-# Plugin_RenderGraph
+# Render Graph
 
-The render graph editor: builds [Helio](https://github.com/Far-Beyond-Pulsar/Helio) render pipelines visually, as `.rendergraph` assets.
+See and edit how a frame is drawn: which passes run, in what order and with which data. The result is a `.rendergraph` file that a level can use as its render pipeline.
 
-`pulsar.render_graph` ("Render Graph") is a plugin of
-[Pulsar-Native](https://github.com/Far-Beyond-Pulsar/Pulsar-Native), which
-vendors this repository as a git submodule at `plugins/vendor/render_bps`. A
-project turns it on or off in its `Pulsar.toml` (`[plugins]`).
+## Getting started
+
+1. In **Files**, right-click, choose **New** and pick **Render Graph**, or open a shipped pipeline and save a copy to the project.
+2. Edit it in the editor that opens.
+3. Pick it as the level's pipeline in **World Settings**.
+
+## What you need
+
+Pulsar. The plugin comes with the engine and is on by default, so there is nothing to install. A project can turn it off in its `Pulsar.toml`:
+
+```toml
+[plugins]
+"pulsar.render_graph" = false
+```
 
 ## What it does
 
@@ -21,7 +31,21 @@ are assets of [Plugin_DefaultPipelines](https://github.com/Far-Beyond-Pulsar/Plu
 It is an editor tool (`editor_only`): a game never links it. It is built into
 the editor and has no library of its own yet.
 
-## Layout
+## Known gaps
+
+- Depends on Helio work not built yet (see `src/seam.rs`): format 2 fields on `GraphAsset`,
+  v1 migration, and an explicit "disconnected" binding.
+- GPU times are matched to nodes by pass name; run states are computed from the wiring, not from
+  the running frame.
+
+## For developers
+
+`pulsar.render_graph` ("Render Graph") is a plugin of
+[Pulsar-Native](https://github.com/Far-Beyond-Pulsar/Pulsar-Native), which
+vendors this repository as a git submodule at `plugins/vendor/render_bps`. A
+project turns it on or off in its `Pulsar.toml` (`[plugins]`).
+
+### Layout
 
 | Path | What |
 |---|---|
@@ -33,14 +57,7 @@ the editor and has no library of its own yet.
 | `src/preview.rs` | The pipeline preview |
 | `examples_assets/` | Small teaching graphs, shown read-only in the editor |
 
-## Known gaps
-
-- Depends on Helio work not built yet (see `src/seam.rs`): format 2 fields on `GraphAsset`,
-  v1 migration, and an explicit "disconnected" binding.
-- GPU times are matched to nodes by pass name; run states are computed from the wiring, not from
-  the running frame.
-
-## Building and testing
+### Building and testing
 
 This plugin's crates are members of Pulsar-Native's workspace (their
 dependencies are `workspace = true`), so it builds only inside a Pulsar-Native
