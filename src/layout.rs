@@ -13,9 +13,14 @@ use helio_core::graph::ports::{ColumnType, Direction};
 use crate::model::{self, Mark, Resolved};
 use helio_graph_asset::GraphAsset;
 
-pub const COL_W: f32 = 76.0;
+/// Narrowest and widest a column is: as wide as its name between them.
+pub const COL_MIN: f32 = 44.0;
+pub const COL_MAX: f32 = 200.0;
+/// Room around a header's name.
+pub const COL_PAD: f32 = 18.0;
 pub const GPU_W: f32 = 70.0;
-pub const HEADER_H: f32 = 58.0;
+pub const BAND_H: f32 = 22.0;
+pub const COLS_H: f32 = 38.0;
 pub const GROUP_H: f32 = 28.0;
 pub const NOTE_H: f32 = 24.0;
 pub const PASS_H: f32 = 27.0;
@@ -51,8 +56,56 @@ pub struct Row {
     pub h: f32,
 }
 
+/// What is shown, beside the document.
+#[derive(Clone, Debug)]
+pub struct Options {
+    pub filter: Filter,
+    /// Ids of folded groups.
+    pub folded: HashSet<String>,
+    /// Show only the passes using this column, and their columns.
+    pub only: Option<usize>,
+    /// Indices of the selected passes.
+    pub selected: HashSet<usize>,
+    /// Hide the columns only a folded group's own passes use.
+    pub hide_internal: bool,
+    /// Columns in the order of first write (else by name).
+    pub by_first_write: bool,
+    /// A family band above short names.
+    pub bands: bool,
+}
+
+impl Default for Options {
+    fn default() -> Self {
+        Self {
+            filter: Filter::All,
+            folded: HashSet::new(),
+            only: None,
+            selected: HashSet::new(),
+            hide_internal: true,
+            by_first_write: true,
+            bands: true,
+        }
+    }
+}
+
+/// The name a column's header shows.
+pub fn header_name(column: &model::Column, bands: bool) -> &str {
+    if bands {
+        &column.short
+    } else {
+        &column.name
+    }
+}
+
+/// A column's width for a name measuring `text` pixels.
+pub fn column_width(text: f32) -> f32 {
+    (text.ceil() + COL_PAD).clamp(COL_MIN, COL_MAX)
+}
+
 #[derive(Clone, Debug, Default)]
 pub struct ColumnCells {
+    /// Index into [`Resolved::columns`].
+    pub column: usize,
     /// Rows with a mark, ascending.
     pub marks: Vec<(usize, Mark)>,
     /// First and last row the line runs through.
@@ -63,7 +116,12 @@ pub struct ColumnCells {
 pub struct TableLayout {
     pub rows: Vec<Row>,
     pub height: f32,
+    /// The columns shown, left to right; every column index below is one here.
     pub columns: Vec<ColumnCells>,
+    /// The left edge of each column, and the right edge of the last.
+    pub x: Vec<f32>,
+    /// Columns hidden as internal to folded groups.
+    pub hidden: usize,
     /// Columns a row can be connected to and has no mark in, ascending.
     pub connectable: Vec<Vec<usize>>,
     /// Row of each pass that is shown.
@@ -74,10 +132,16 @@ impl TableLayout {
     pub fn build(
         asset: &GraphAsset,
         view: &Resolved,
-        filter: Filter,
-        folded: &HashSet<String>,
+        options: &Options,
         cost: impl Fn(usize) -> Option<f32>,
     ) -> Self {
+        let filter = options.filter;
+        let folded = &options.folded;
+        let users: Option<HashSet<usize>> = options.only.map(|column| {
+            (0..view.passes.len())
+                .filter(|&p| view.marks(p).contains_key(&column))
+                .collect()
+        });
         let shown: Option<HashSet<usize>> = match filter {
             Filter::All => None,
             Filter::NotRunning => Some(
@@ -99,10 +163,29 @@ impl TableLayout {
                 )
             }
         };
-        let visible = |p: usize| shown.as_ref().is_none_or(|s| s.contains(&p));
+        let visible = |p: usize| {
+            shown.as_ref().is_none_or(|s| s.contains(&p))
+                && users.as_ref().is_none_or(|s| s.contains(&p))
+        };
+        // A filtered table is expanded and has no footer.
+        let whole = filter == Filter::All && users.is_none();
+
+        let (order, hidden) = shown_columns(view, options, users.as_ref());
+        // Where each view column is shown.
+        let mut at: Vec<Option<usize>> = vec![None; view.columns.len()];
+        for (shown, &column) in order.iter().enumerate() {
+            at[column] = Some(shown);
+        }
 
         let mut layout = TableLayout {
-            columns: vec![ColumnCells::default(); view.columns.len()],
+            columns: order
+                .iter()
+                .map(|&column| ColumnCells {
+                    column,
+                    ..Default::default()
+                })
+                .collect(),
+            hidden,
             ..Default::default()
         };
         let mut y = 0.0;
@@ -122,6 +205,7 @@ impl TableLayout {
             }
         }
 
+        let at = &at;
         let pass_row =
             |layout: &mut TableLayout,
              p: usize,
@@ -141,7 +225,9 @@ impl TableLayout {
                 layout.pass_rows.insert(p, row);
                 let marks = view.marks(p);
                 for (&column, &mark) in &marks {
-                    layout.columns[column].marks.push((row, mark));
+                    if let Some(c) = at[column] {
+                        layout.columns[c].marks.push((row, mark));
+                    }
                 }
                 let mut open: Vec<usize> = Vec::new();
                 for port in pass
@@ -151,7 +237,11 @@ impl TableLayout {
                 {
                     for (ty, list) in &types {
                         if port.ty.accepts(ty).is_ok() {
-                            open.extend(list.iter().copied().filter(|c| !marks.contains_key(c)));
+                            open.extend(
+                                list.iter()
+                                    .filter(|c| !marks.contains_key(c))
+                                    .filter_map(|&c| at[c]),
+                            );
                         }
                     }
                 }
@@ -170,11 +260,11 @@ impl TableLayout {
                 group_at += 1;
                 let members: Vec<usize> = group.passes.clone().filter(|&m| visible(m)).collect();
                 p = group.passes.end;
-                if members.is_empty() && filter != Filter::All {
+                if members.is_empty() && !whole {
                     continue;
                 }
                 let header = push(&mut layout, RowKind::Group(g), GROUP_H);
-                if folded.contains(&group.id) && filter == Filter::All {
+                if folded.contains(&group.id) && whole {
                     let mut merged: HashMap<usize, Mark> = HashMap::new();
                     for &m in &members {
                         for (column, mark) in view.marks(m) {
@@ -193,7 +283,9 @@ impl TableLayout {
                         }
                     }
                     for (column, mark) in merged {
-                        layout.columns[column].marks.push((header, mark));
+                        if let Some(c) = at[column] {
+                            layout.columns[c].marks.push((header, mark));
+                        }
                     }
                 } else {
                     for m in members {
@@ -210,7 +302,7 @@ impl TableLayout {
             }
             p += 1;
         }
-        if filter == Filter::All {
+        if whole {
             push(&mut layout, RowKind::Footer, FOOTER_H);
         }
         layout.height = y;
@@ -222,7 +314,37 @@ impl TableLayout {
                 _ => None,
             };
         }
+        let widths: Vec<f32> = order
+            .iter()
+            .map(|&c| {
+                let name = header_name(&view.columns[c], options.bands);
+                column_width(name.chars().count() as f32 * 6.6)
+            })
+            .collect();
+        layout.set_widths(&widths);
         layout
+    }
+
+    /// Sets each shown column's width (the estimate is replaced once the text
+    /// is measured).
+    pub fn set_widths(&mut self, widths: &[f32]) {
+        let mut x = 0.0;
+        self.x = std::iter::once(0.0)
+            .chain(widths.iter().map(|w| {
+                x += w;
+                x
+            }))
+            .collect();
+    }
+
+    /// The width of all shown columns.
+    pub fn width(&self) -> f32 {
+        self.x.last().copied().unwrap_or(0.0)
+    }
+
+    /// The shown column of a view column.
+    pub fn shown(&self, column: usize) -> Option<usize> {
+        self.columns.iter().position(|c| c.column == column)
     }
 
     /// The rows overlapping `top..bottom`.
@@ -240,15 +362,17 @@ impl TableLayout {
     /// The columns overlapping `left..right`.
     pub fn columns_in(&self, left: f32, right: f32) -> Range<usize> {
         let count = self.columns.len();
-        let first = ((left / COL_W).floor().max(0.0) as usize).min(count);
-        let last = ((right / COL_W).ceil().max(0.0) as usize).min(count);
+        let first = self.x[1..].partition_point(|&end| end <= left).min(count);
+        let last = self.x[..count].partition_point(|&start| start < right);
         first..last.max(first)
     }
 
     pub fn column_at(&self, x: f32) -> Option<usize> {
-        (x >= 0.0)
-            .then(|| (x / COL_W) as usize)
-            .filter(|&c| c < self.columns.len())
+        if x < 0.0 {
+            return None;
+        }
+        let at = self.x[1..].partition_point(|&end| end <= x);
+        (at < self.columns.len()).then_some(at)
     }
 
     /// The marks of `column` in `rows`.
@@ -270,4 +394,41 @@ impl TableLayout {
     pub fn is_connectable(&self, row: usize, column: usize) -> bool {
         self.connectable[row].binary_search(&column).is_ok()
     }
+}
+
+/// The view columns shown under `options`, and how many are hidden as internal
+/// to folded groups.
+fn shown_columns(
+    view: &Resolved,
+    options: &Options,
+    users: Option<&HashSet<usize>>,
+) -> (Vec<usize>, usize) {
+    let mut of_column: Vec<Vec<usize>> = vec![Vec::new(); view.columns.len()];
+    for p in 0..view.passes.len() {
+        for column in view.marks(p).into_keys() {
+            of_column[column].push(p);
+        }
+    }
+    let mut hidden = 0;
+    let mut columns: Vec<usize> = (0..view.columns.len())
+        .filter(|&c| match users {
+            Some(users) => of_column[c].iter().any(|p| users.contains(p)),
+            None => {
+                let internal = options.hide_internal
+                    && options.filter == Filter::All
+                    && model::internal_to_folded(
+                        &of_column[c],
+                        |p| view.passes[p].group,
+                        |g| options.folded.contains(&view.groups[g].id),
+                        &options.selected,
+                    );
+                hidden += usize::from(internal);
+                !internal
+            }
+        })
+        .collect();
+    if !options.by_first_write {
+        columns.sort_by(|&a, &b| view.columns[a].name.cmp(&view.columns[b].name));
+    }
+    (columns, hidden)
 }
