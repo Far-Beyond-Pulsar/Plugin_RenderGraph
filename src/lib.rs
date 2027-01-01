@@ -130,7 +130,6 @@ impl EditorPluginEditor for RenderBpsPlugin {
     }
 }
 
-impl EditorPluginStatusbar for RenderBpsPlugin {}
 impl EditorPluginAi for RenderBpsPlugin {}
 impl EditorPluginComponents for RenderBpsPlugin {
     fn component_definitions(&self) -> Vec<ComponentDefinition> {
