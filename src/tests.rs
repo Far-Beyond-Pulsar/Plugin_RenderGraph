@@ -9,7 +9,7 @@ use helio_presets::graphs::base_registry;
 use crate::dialogs::step;
 use crate::document;
 use crate::editor::sharing::{from_model, take_back, to_model};
-use crate::layout::{Filter, RowKind, TableLayout};
+use crate::layout::{Options, RowKind, TableLayout};
 use crate::model::{self, Item, Place};
 
 fn kinds(registry: &NodeRegistry) -> Vec<String> {
@@ -92,7 +92,7 @@ fn layout_looks_up_only_what_is_in_view() {
         model::add_pass(&mut asset, &kinds[i % kinds.len()], &Place::End);
     }
     let view = model::resolve(&asset, &registry);
-    let layout = TableLayout::build(&asset, &view, Filter::All, &HashSet::new(), |_| None);
+    let layout = TableLayout::build(&asset, &view, &Options::default(), |_| None);
     let rows = layout.rows_in(1000.0, 1500.0);
     assert!(rows.len() < 30, "{rows:?}");
     assert!(layout.rows[rows.start].y <= 1000.0);
@@ -100,5 +100,48 @@ fn layout_looks_up_only_what_is_in_view() {
         layout.rows.last().map(|r| r.kind.clone()),
         Some(RowKind::Footer)
     );
-    assert!(layout.columns_in(760.0, 1520.0).len() <= 11);
+    let shown = layout.columns_in(760.0, 1520.0);
+    assert!(shown.len() <= 760 / 44 + 2, "{shown:?}");
+    assert_eq!(layout.column_at(layout.x[1]), Some(1));
+    assert_eq!(layout.column_at(layout.width()), None);
+}
+
+#[test]
+fn columns_follow_first_write_with_families_together() {
+    let names = ["depth", "sky_view", "shadow_atlas", "sky_table", "target"];
+    let first_write = [Some(0), Some(3), Some(1), Some(2), None];
+    let arranged = model::arrange(&names, &first_write);
+    let ordered: Vec<&str> = arranged.order.iter().map(|&c| names[c]).collect();
+    // Never written first, then by first write; the sky family keeps the place
+    // of its first member.
+    assert_eq!(
+        ordered,
+        ["target", "depth", "shadow_atlas", "sky_table", "sky_view"]
+    );
+    // One name alone is no family; two sharing a prefix are.
+    assert_eq!(arranged.bands, [None, None, None, Some("sky".to_string())]);
+    assert_eq!(arranged.band, [0, 1, 2, 3, 3]);
+    assert_eq!(
+        arranged.short,
+        ["target", "depth", "shadow_atlas", "table", "view"]
+    );
+}
+
+#[test]
+fn a_column_is_internal_only_to_its_folded_group_and_not_the_selection() {
+    let group = |p: usize| (p < 3).then_some(0);
+    let none = HashSet::new();
+    let folded = |g: usize| g == 0;
+    assert!(model::internal_to_folded(&[0, 1], group, folded, &none));
+    // Someone outside the group uses it, the group is open, or a selected pass
+    // uses it.
+    assert!(!model::internal_to_folded(&[0, 4], group, folded, &none));
+    assert!(!model::internal_to_folded(&[0, 1], group, |_| false, &none));
+    assert!(!model::internal_to_folded(
+        &[0, 1],
+        group,
+        folded,
+        &HashSet::from([1])
+    ));
+    assert!(!model::internal_to_folded(&[], group, folded, &none));
 }

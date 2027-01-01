@@ -121,7 +121,9 @@ impl RenderGraphEditor {
             }
             Action::GoColumn(column) => {
                 self.clear_search(window, cx);
-                self.reveal_column(column, cx);
+                self.buffer_search
+                    .update(cx, |input, cx| input.set_value_silent("", window, cx));
+                self.focus_column(column, cx);
             }
             Action::Add(kind, place) => {
                 self.clear_search(window, cx);
@@ -283,6 +285,21 @@ impl RenderGraphEditor {
                 action: Action::Add(d.kind.clone(), Place::End),
             });
         passes.chain(columns).chain(new).collect()
+    }
+
+    /// The buffers matching what is typed into "Find a buffer".
+    fn buffer_hits(&self, query: &str) -> Vec<Choice> {
+        self.view
+            .columns
+            .iter()
+            .enumerate()
+            .filter(|(_, c)| c.name.to_lowercase().contains(query))
+            .map(|(i, c)| Choice {
+                label: c.name.clone(),
+                detail: kind_label(&c.ty),
+                action: Action::GoColumn(i),
+            })
+            .collect()
     }
 
     fn palette_choices(&self, place: &Place, query: &str) -> Vec<Choice> {
@@ -457,6 +474,20 @@ impl RenderGraphEditor {
             let list = self.choice_list("render-graph-search", hits, 12, cx);
             layers.push(
                 self.popup((width / 2.0 - 240.0).max(8.0), 40.0, 480.0, cx)
+                    .child(list)
+                    .into_any_element(),
+            );
+        }
+        let query = self.buffer_search.read(cx).value().trim().to_lowercase();
+        if !query.is_empty() && self.buffer_list {
+            let hits = self.buffer_hits(&query);
+            let list = self.choice_list("render-graph-buffers", hits, 12, cx);
+            layers.push(
+                self.popup((width / 2.0 - 240.0).max(8.0), 40.0, 360.0, cx)
+                    .on_mouse_down_out(cx.listener(|this, _, _, cx| {
+                        this.buffer_list = false;
+                        cx.notify();
+                    }))
                     .child(list)
                     .into_any_element(),
             );

@@ -21,18 +21,30 @@ use ui::scroll::{ScrollHandleOffsetable, Scrollbar};
 use ui::{h_flex, v_flex, ActiveTheme as _, IconName, Selectable as _, Sizable as _};
 
 use crate::editor::{Editing, RenderGraphEditor};
-use crate::layout::{Filter, Row, RowKind, TableLayout, COL_W, GPU_W, HEADER_H};
+use crate::layout::{
+    column_width, header_name, Filter, Row, RowKind, TableLayout, BAND_H, COLS_H, GPU_W,
+};
 use crate::model::{Mark, Resolved, State};
 
-/// The column colours, cycled by column.
+/// The column colours, cycled by band (a family, or a lone column).
 const PALETTE: [u32; 10] = [
     0x60a5fa, 0xfbbf24, 0x4ade80, 0xc084fc, 0x22d3ee, 0xf472b6, 0xfb923c, 0xa3e635, 0x818cf8,
     0x2dd4bf,
 ];
 
-pub(crate) fn column_colour(column: usize) -> Hsla {
-    rgb(PALETTE[column % PALETTE.len()]).into()
+pub(crate) fn column_colour(band: usize) -> Hsla {
+    rgb(PALETTE[band % PALETTE.len()]).into()
 }
+
+/// Where a column's line runs and its marks sit, from the column's centre: the
+/// line beside the marks, never over them, tied to each by a stub, curving
+/// into the first and last.
+const LINE_X: f32 = 8.0;
+const MARK_X: f32 = -9.0;
+const RADIUS: f32 = 7.0;
+
+/// The size of a header's name.
+const HEADER_TEXT: f32 = 11.5;
 
 /// What a column holds, in a word.
 pub(crate) fn kind_label(ty: &ColumnType) -> String {
@@ -99,18 +111,6 @@ impl TableScroll {
         }
         s.clamp();
     }
-
-    pub fn show_column(&self, column: usize) {
-        let mut s = self.0.borrow_mut();
-        let cells = s.view.0 - s.fixed;
-        let left = column as f32 * COL_W;
-        if left < s.x {
-            s.x = left;
-        } else if left + COL_W > s.x + cells {
-            s.x = left + COL_W - cells;
-        }
-        s.clamp();
-    }
 }
 
 impl ScrollHandleOffsetable for TableScroll {
@@ -151,14 +151,13 @@ struct Paint {
     hover: Option<(usize, usize)>,
     /// Columns a selected pass reads or writes.
     hot: HashSet<usize>,
+    /// Each shown column's colour.
+    column_colours: Vec<Hsla>,
     selected_rows: HashSet<usize>,
 }
 
 /// Where a comment's text starts, and so the passes under a group.
 const NOTE_INDENT: f32 = 22.0;
-const LINE_X: f32 = 8.0;
-const MARK_X: f32 = -9.0;
-const RADIUS: f32 = 7.0;
 const MARK: f32 = 11.0;
 
 fn rect(x: f32, y: f32, w: f32, h: f32) -> Bounds<Pixels> {
@@ -205,8 +204,9 @@ fn paint_cells(bounds: Bounds<Pixels>, paint: &Paint, window: &mut Window) {
     let rows = layout.rows_in(paint.y, paint.y + height);
     let columns = layout.columns_in(paint.x, paint.x + width);
     let row_top = |row: usize| top + layout.rows[row].y - paint.y;
-    let column_left = |column: usize| left + column as f32 * COL_W - paint.x;
-    let content_w = (layout.columns.len() as f32 * COL_W - paint.x).min(width);
+    let column_left = |column: usize| left + layout.x[column] - paint.x;
+    let column_w = |column: usize| layout.x[column + 1] - layout.x[column];
+    let content_w = (layout.width() - paint.x).min(width);
     let content_h = (layout.height - paint.y).min(height);
 
     // One hatch under the whole table: every cell not painted over cannot connect.
@@ -230,7 +230,7 @@ fn paint_cells(bounds: Bounds<Pixels>, paint: &Paint, window: &mut Window) {
                 .iter()
                 .take_while(|&&column| column < columns.end)
             {
-                let cell = rect(column_left(column), y, COL_W, h);
+                let cell = rect(column_left(column), y, column_w(column), h);
                 let hovered = paint.hover == Some((row, column));
                 window.paint_quad(fill(cell, if hovered { c.hover } else { c.background }));
                 if hovered {
@@ -243,7 +243,12 @@ fn paint_cells(bounds: Bounds<Pixels>, paint: &Paint, window: &mut Window) {
     for column in columns.clone() {
         for &(row, _) in layout.marks_in(column, &rows) {
             if matches!(layout.rows[row].kind, RowKind::Pass(_)) {
-                let cell = rect(column_left(column), row_top(row), COL_W, layout.rows[row].h);
+                let cell = rect(
+                    column_left(column),
+                    row_top(row),
+                    column_w(column),
+                    layout.rows[row].h,
+                );
                 window.paint_quad(fill(cell, c.background));
             }
         }
@@ -257,7 +262,7 @@ fn paint_cells(bounds: Bounds<Pixels>, paint: &Paint, window: &mut Window) {
         }
     }
     for column in columns.clone() {
-        let x = column_left(column) + COL_W - 1.0;
+        let x = column_left(column) + column_w(column) - 1.0;
         window.paint_quad(fill(
             rect(x, top, 1.0, content_h.max(0.0)),
             c.line.opacity(0.4),
@@ -272,13 +277,13 @@ fn paint_cells(bounds: Bounds<Pixels>, paint: &Paint, window: &mut Window) {
         if last < rows.start || first >= rows.end {
             continue;
         }
-        let base = column_colour(column);
+        let base = paint.column_colours[column];
         let colour = if paint.hot.contains(&column) {
             base
         } else {
             base.opacity(0.6)
         };
-        let centre = column_left(column) + COL_W / 2.0;
+        let centre = (column_left(column) + column_w(column) / 2.0).round();
         let (line, mark) = (centre + LINE_X, centre + MARK_X);
         let middle = |row: usize| (row_top(row) + layout.rows[row].h / 2.0).round();
         let tie = |window: &mut Window, row: usize, to: f32| {
@@ -369,7 +374,41 @@ impl RenderGraphEditor {
             .iter()
             .filter_map(|id| view.pass_index(id))
             .flat_map(|p| view.marks(p).into_keys())
+            .filter_map(|column| self.layout.shown(column))
             .collect()
+    }
+
+    /// Replaces the layout's estimated column widths by the names' measured
+    /// ones, once per layout.
+    fn measure_columns(&mut self, window: &mut Window) {
+        if !std::mem::take(&mut self.unmeasured) {
+            return;
+        }
+        let font = window.text_style().font();
+        let widths: Vec<f32> = self
+            .layout
+            .columns
+            .iter()
+            .map(|cells| {
+                let name = header_name(&self.view.columns[cells.column], self.bands);
+                let shaped = window.text_system().shape_line(
+                    SharedString::from(name.to_string()),
+                    px(HEADER_TEXT),
+                    &[TextRun {
+                        len: name.len(),
+                        font: font.clone(),
+                        color: gpui::black().into(),
+                        background_color: None,
+                        underline: None,
+                        strikethrough: None,
+                        letter_spacing: None,
+                    }],
+                    None,
+                );
+                column_width(f32::from(shaped.width))
+            })
+            .collect();
+        Rc::make_mut(&mut self.layout).set_widths(&widths);
     }
 
     pub(crate) fn table(
@@ -377,6 +416,7 @@ impl RenderGraphEditor {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) -> impl IntoElement {
+        self.measure_columns(window);
         let layout = self.layout.clone();
         let view = self.view.clone();
         let names = self.names_width(window);
@@ -384,7 +424,7 @@ impl RenderGraphEditor {
         {
             let mut scroll = self.scroll.0.borrow_mut();
             scroll.fixed = fixed;
-            scroll.content = (fixed + view.columns.len() as f32 * COL_W, layout.height);
+            scroll.content = (fixed + layout.width(), layout.height);
             scroll.clamp();
         }
         let (sx, sy) = self.scroll.offsets();
@@ -396,7 +436,7 @@ impl RenderGraphEditor {
             let window = window.viewport_size();
             (f32::from(window.width), f32::from(window.height))
         };
-        let rows = layout.rows_in(sy, sy + size.1 + COL_W);
+        let rows = layout.rows_in(sy, sy + size.1 + BAND_H);
         let columns = layout.columns_in(sx, sx + size.0);
 
         let names_pane = div()
@@ -432,6 +472,11 @@ impl RenderGraphEditor {
             y: sy,
             hover: self.hover,
             hot: self.hot_columns(&view),
+            column_colours: layout
+                .columns
+                .iter()
+                .map(|c| column_colour(view.columns[c.column].band))
+                .collect(),
             selected_rows,
         };
         let scroll = self.scroll.clone();
@@ -542,6 +587,8 @@ impl RenderGraphEditor {
                 let plain = !modifiers.secondary() && !modifiers.shift;
                 let actionable = self.layout.is_connectable(row, column)
                     || self.layout.mark_at(column, row).is_some_and(Mark::reads);
+                // Named before the selection moves the columns shown.
+                let column = self.layout.columns[column].column;
                 self.select_with(&id, modifiers, cx);
                 if plain && actionable {
                     self.click_cell(pass, column, cx);
@@ -563,7 +610,10 @@ impl RenderGraphEditor {
             return None;
         };
         let title = &self.view.passes.get(pass)?.title;
-        let col = self.view.columns.get(column)?;
+        let col = self
+            .view
+            .columns
+            .get(self.layout.columns.get(column)?.column)?;
         let text = match self.layout.mark_at(column, row) {
             Some(Mark::FirstWrite) => {
                 t!(
@@ -585,7 +635,7 @@ impl RenderGraphEditor {
             None => t!("RenderGraph.Cell.Cannot", pass = title, column = col.name),
         }
         .to_string();
-        let x = fixed + column as f32 * COL_W - sx + 8.0;
+        let x = fixed + self.layout.x[column] - sx + 8.0;
         let y = self.layout.rows[row].y - sy + self.layout.rows[row].h + 2.0;
         Some(
             div()
@@ -648,61 +698,100 @@ impl RenderGraphEditor {
             .timings
             .total
             .map_or_else(|| "–".to_string(), |ms| format!("{ms:.2}"));
-        let headers = columns.map(|c| {
+        let layout = self.layout.clone();
+        let bands = self.bands;
+        let top = if bands { BAND_H } else { 0.0 };
+        let mut headers: Vec<AnyElement> = Vec::new();
+        for at in columns.clone() {
+            let c = layout.columns[at].column;
             let column = &self.view.columns[c];
             let tip = format!("{} ({})", column.name, column.ty);
-            let writer = self.view.writers[c].first().copied();
-            div()
-                .id(("column-header", c))
-                .absolute()
-                .top_0()
-                .bottom_0()
-                .left(px(c as f32 * COL_W - sx))
-                .w(px(COL_W))
-                .px_1()
-                .border_r_1()
-                .border_color(cx.theme().border.opacity(0.4))
-                .child(
-                    v_flex()
-                        .size_full()
-                        .justify_center()
-                        .items_center()
-                        .child(
+            let filtered = self.only_column() == Some(c);
+            let left = layout.x[at] - sx;
+            let width = layout.x[at + 1] - layout.x[at];
+            headers.push(
+                div()
+                    .id(("column-header", c))
+                    .absolute()
+                    .top(px(top))
+                    .h(px(COLS_H))
+                    .left(px(left))
+                    .w(px(width))
+                    .px_1()
+                    .border_r_1()
+                    .border_color(cx.theme().border.opacity(0.4))
+                    .cursor_pointer()
+                    .when(filtered, |d| d.bg(cx.theme().secondary))
+                    .hover(|s| s.bg(cx.theme().secondary))
+                    .child(
+                        h_flex().size_full().justify_center().child(
                             div()
-                                .w_full()
-                                .text_xs()
+                                .max_w_full()
+                                .text_size(px(HEADER_TEXT))
                                 .truncate()
-                                .child(column.name.clone()),
-                        )
-                        .child(
-                            div()
-                                .w_full()
-                                .text_size(px(10.5))
-                                .text_color(cx.theme().muted_foreground)
-                                .truncate()
-                                .child(kind_label(&column.ty)),
+                                .child(header_name(column, bands).to_string()),
                         ),
-                )
-                .child(
+                    )
+                    .child(
+                        div()
+                            .absolute()
+                            .left_0()
+                            .right_0()
+                            .bottom_0()
+                            .h(px(3.0))
+                            .bg(column_colour(column.band)),
+                    )
+                    .tooltip(move |window, cx| {
+                        ui::tooltip::Tooltip::new(tip.clone()).build(window, cx)
+                    })
+                    .on_click(cx.listener(move |this, _, _, cx| this.toggle_only(c, cx)))
+                    .into_any_element(),
+            );
+        }
+        if bands {
+            // Runs of one band among the shown columns, over the visible ones.
+            let band_of = |at: usize| self.view.columns[layout.columns[at].column].band;
+            let mut at = columns.start;
+            while at > 0 && at < layout.columns.len() && band_of(at - 1) == band_of(at) {
+                at -= 1;
+            }
+            while at < columns.end {
+                let band = band_of(at);
+                let mut end = at + 1;
+                while end < layout.columns.len() && band_of(end) == band {
+                    end += 1;
+                }
+                let colour = column_colour(band);
+                let label = self.view.bands[band].as_deref().map(|family| {
+                    let mut chars = family.chars();
+                    chars.next().map_or_else(String::new, |first| {
+                        first.to_uppercase().chain(chars).collect()
+                    })
+                });
+                headers.push(
                     div()
                         .absolute()
-                        .left(px(8.0))
-                        .right(px(8.0))
-                        .bottom_0()
-                        .h(px(3.0))
-                        .bg(column_colour(c)),
-                )
-                .tooltip(move |window, cx| ui::tooltip::Tooltip::new(tip.clone()).build(window, cx))
-                .when_some(writer, |header, writer| {
-                    header
-                        .cursor_pointer()
-                        .on_click(cx.listener(move |this, _, _, cx| this.reveal(writer, cx)))
-                })
-        });
-        let headers: Vec<_> = headers.collect();
+                        .top_0()
+                        .h(px(BAND_H))
+                        .left(px(layout.x[at] - sx))
+                        .w(px(layout.x[end] - layout.x[at]))
+                        .border_b_2()
+                        .border_color(colour)
+                        .when_some(label, |d, label| {
+                            d.bg(colour.opacity(0.15))
+                                .px_1()
+                                .text_size(px(HEADER_TEXT))
+                                .font_weight(FontWeight::SEMIBOLD)
+                                .child(div().truncate().child(label))
+                        })
+                        .into_any_element(),
+                );
+                at = end;
+            }
+        }
         h_flex()
             .w_full()
-            .h(px(HEADER_H))
+            .h(px(top + COLS_H))
             .flex_shrink_0()
             .border_b_1()
             .border_color(cx.theme().border)
