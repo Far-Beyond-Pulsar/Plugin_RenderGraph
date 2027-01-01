@@ -120,6 +120,9 @@ pub struct RenderGraphEditor {
     pub(crate) asset: GraphAsset,
     /// The document as on disk.
     saved: GraphAsset,
+    /// What the file held when it was last read or written here.
+    seen: ui_common::document_io::Seen,
+    me: WeakEntity<Self>,
     pub(crate) view: Rc<Resolved>,
     pub(crate) layout: Rc<TableLayout>,
     pub(crate) history: SharedHistory<Command>,
@@ -183,6 +186,30 @@ impl Panel for RenderGraphEditor {
 
     fn tab_unsaved(&self, _cx: &App) -> bool {
         self.is_dirty()
+    }
+
+    fn can_save_tab(&self, _cx: &App) -> bool {
+        // A read-only graph is only saved as a copy, which the person asks for.
+        self.load == Load::Ready && self.read_only.is_none()
+    }
+
+    fn save_tab(&mut self, _: &mut Window, cx: &mut App) -> ui::dock::SaveTab {
+        ui_common::document_io::save_later(self.me.clone(), cx, |editor, cx| {
+            // The write runs now; a file someone else wrote is left alone.
+            let text = document::to_text(&editor.asset);
+            let written = editor
+                .seen
+                .check(&editor.file, text.as_bytes())
+                .and_then(|()| {
+                    editor.save(cx);
+                    if !editor.is_dirty() {
+                        return Ok(());
+                    }
+                    let why = editor.status.as_ref().map(|status| status.text.clone());
+                    Err(why.unwrap_or_else(|| "the graph was not saved".to_owned()))
+                });
+            Task::ready(written)
+        })
     }
 
     fn title(&self, _window: &Window, _cx: &App) -> AnyElement {
@@ -253,6 +280,8 @@ impl RenderGraphEditor {
             registry: Arc::new(NodeRegistry::new()),
             asset: GraphAsset::default(),
             saved: GraphAsset::default(),
+            seen: Default::default(),
+            me: cx.weak_entity(),
             view: Rc::default(),
             layout: Rc::default(),
             history: Arc::new(Mutex::new(History::with_capacity(UNDO_LIMIT))),
@@ -295,12 +324,15 @@ impl RenderGraphEditor {
     fn read_file(&self, window: &mut Window, cx: &mut Context<Self>) {
         let file = self.file.clone();
         let writable = self.read_only.is_none();
+        let seen = self.seen.clone();
         cx.spawn_in(window, async move |this, cx| {
             let loaded = cx
                 .background_executor()
                 .spawn(async move {
                     let registry = pipelines::graph_node_registry();
                     let loaded = document::load(&file, writable, &registry);
+                    // After the read, which rewrites an old format.
+                    seen.note_file(&file);
                     (registry, loaded)
                 })
                 .await;
@@ -914,6 +946,7 @@ impl RenderGraphEditor {
         }
         match document::write(&self.file, &self.asset) {
             Ok(()) => {
+                self.seen.note(document::to_text(&self.asset).as_bytes());
                 self.mark_saved();
                 self.say(false, t!("RenderGraph.Status.Saved").to_string(), cx);
                 self.compile(cx);
