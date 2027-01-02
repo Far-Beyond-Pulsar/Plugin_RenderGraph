@@ -269,7 +269,7 @@ fn paint_cells(bounds: Bounds<Pixels>, paint: &Paint, window: &mut Window) {
         ));
     }
 
-    for column in columns.clone() {
+    for column in columns {
         let Some((first, last)) = layout.columns[column].span else {
             continue;
         };
@@ -495,7 +495,6 @@ impl RenderGraphEditor {
                 };
                 // The first frame and a resize were built from an old size.
                 if grew {
-                    let editor = editor.clone();
                     window.defer(cx, move |_, cx| {
                         let _ = editor.update(cx, |_, cx| cx.notify());
                     });
@@ -867,7 +866,6 @@ impl RenderGraphEditor {
                             .child(TextInput::new(&self.field).xsmall())
                             .into_any_element()
                     } else {
-                        let id = id.clone();
                         let shown = text.clone();
                         div()
                             .id(("note-text", row))
@@ -974,7 +972,7 @@ impl RenderGraphEditor {
         let group = SharedString::from(format!("pass-row-{pass}"));
         let toggle = id.clone();
         let above = id.clone();
-        let select = id.clone();
+        let select = id;
         base.group(group.clone())
             .when(selected, |d| {
                 d.bg(cx.theme().secondary)

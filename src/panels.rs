@@ -843,7 +843,7 @@ impl RenderGraphEditor {
                         .child(kind.clone()),
                 ),
             Prop::Picker { port, value } => {
-                let key = (pass.clone(), *port);
+                let key = (pass, *port);
                 let open = self.picking.as_ref() == Some(&key);
                 let tip = value.clone();
                 base.child(
@@ -882,7 +882,6 @@ impl RenderGraphEditor {
                 current,
             } => {
                 let (port, column, previous) = (*port, column.clone(), *previous);
-                let pass = pass.clone();
                 let tip = label.clone();
                 base.pl(px(24.0))
                     .cursor_pointer()
@@ -904,7 +903,7 @@ impl RenderGraphEditor {
                 column,
             } => {
                 let (port, column) = (*port, *column);
-                let pick = pass.clone();
+                let pick = pass;
                 base.child(
                     div()
                         .id(("output", index))

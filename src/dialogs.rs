@@ -600,7 +600,7 @@ impl RenderGraphEditor {
                         };
                         let selected = this.selected.first() == Some(&pass);
                         let (up, down) = (pass.clone(), pass.clone());
-                        let pick = pass.clone();
+                        let pick = pass;
                         row.when(grouped, |d| d.pl(px(28.0)))
                             .when(selected, |d| d.bg(cx.theme().secondary))
                             .child(div().flex_1().min_w_0().truncate().child(label))
