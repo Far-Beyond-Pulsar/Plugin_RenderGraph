@@ -3,6 +3,8 @@ name = "render_bps_plugin"
 license = "MPL-2.0"
 version = "0.1.0"
 edition = "2021"
+authors = ["Far Beyond Pulsar"]
+repository = "https://github.com/Far-Beyond-Pulsar/Plugin_RenderGraph"
 description = "Table editor for Helio render graphs"
 
 [lib]
