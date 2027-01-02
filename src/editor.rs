@@ -274,8 +274,8 @@ impl RenderGraphEditor {
             text: t!("RenderGraph.Status.ReadOnly", mount = mount).to_string(),
         });
         let editor = Self {
-            file: file.clone(),
-            read_only: read_only.clone(),
+            file,
+            read_only,
             load: Load::Loading,
             registry: Arc::new(NodeRegistry::new()),
             asset: GraphAsset::default(),
